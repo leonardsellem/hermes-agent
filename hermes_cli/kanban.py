@@ -925,8 +925,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     "If an owner disposition already voided this goal, close it with kanban "
                     "complete --outcome voided --authorized-by <owner request_id> "
                     "--disposition \"<what was executed>\"; otherwise record the block with "
-                    "kanban block.",
-                    "Provide evidence matching the task's acceptance criteria.")
+                    "kanban block --kind needs_input.",
+                    "Provide evidence matching the task's acceptance criteria, or — if an owner "
+                    "disposition already voided this goal — close it with kanban complete "
+                    "--outcome voided --authorized-by <owner request_id> --disposition "
+                    "\"<what was executed>\"; a genuine external blocker is kanban block "
+                    "--kind needs_input.")
                 if gate_err:
                     fail_msg[tid] = gate_err
                     return False
@@ -1061,8 +1065,12 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
             conn, tid, summary or "", "review handoff",
             "If an owner disposition already voided this goal, close it with kanban complete "
             "--outcome voided --authorized-by <owner request_id> --disposition "
-            "\"<what was executed>\"; otherwise record the block with kanban block.",
-            "Provide acceptance evidence matching the task.")
+            "\"<what was executed>\"; otherwise record the block with kanban block "
+            "--kind needs_input.",
+            "Provide acceptance evidence matching the task, or — if an owner disposition "
+            "already voided this goal — close it with kanban complete --outcome voided "
+            "--authorized-by <owner request_id> --disposition \"<what was executed>\"; a "
+            "genuine external blocker is kanban block --kind needs_input.")
         if gate_err:
             return _err(gate_err)
         ok, reason = kb.request_review(

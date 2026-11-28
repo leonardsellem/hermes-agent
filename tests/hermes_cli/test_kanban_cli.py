@@ -376,22 +376,24 @@ def test_cli_complete_voided_refuses_unproven_authority(kanban_home, monkeypatch
 
 
 def test_cli_goal_gate_hints_name_available_transitions(kanban_home, monkeypatch):
-    """R3: the CLI completion and review hints name the voided path and an
-    admitted block kind, and never point at Kanban edit (not a worker verb)."""
+    """R3: both CLI gate hints — the blocked verdict and the continue verdict —
+    name the voided path and an admitted block kind, and never point at Kanban
+    edit (not a worker verb)."""
     monkeypatch.setenv("HERMES_PROFILE", "operator")
-    monkeypatch.setattr(
-        kc, "_goal_mode_handoff_rejection",
-        lambda task, evidence: ("blocked", "judge says no"))
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="goal card", goal_mode=True, body="Must achieve X.")
 
-    for command in (f"complete {tid} --summary 'done, trust me'",
-                    f"request-review {tid} --summary 'done, trust me'"):
-        out = kc.run_slash(command)
-        assert "judge says no" in out, (command, out)
-        assert "kanban edit" not in out and "kanban_edit" not in out, (command, out)
-        assert "outcome voided" in out, (command, out)
-        assert "kanban block" in out, (command, out)
+    for verdict in ("blocked", "continue"):
+        monkeypatch.setattr(
+            kc, "_goal_mode_handoff_rejection",
+            lambda task, evidence, v=verdict: (v, "judge says no"))
+        for command in (f"complete {tid} --summary 'done, trust me'",
+                        f"request-review {tid} --summary 'done, trust me'"):
+            out = kc.run_slash(command)
+            assert "judge says no" in out, (verdict, command, out)
+            assert "kanban edit" not in out and "kanban_edit" not in out, (verdict, command, out)
+            assert "outcome voided" in out, (verdict, command, out)
+            assert "kanban block" in out, (verdict, command, out)
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, tid).status == "ready"
 

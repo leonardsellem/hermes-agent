@@ -2694,12 +2694,14 @@ def _voided_authorization_error(
             f"card's latest needs_input block"
         )
     after = rows[block_at + 1:]
-    if not any(row["kind"] == "unblocked" for row in after):
+    first_unblock = next(
+        (i for i, row in enumerate(after) if row["kind"] == "unblocked"), None)
+    if first_unblock is None:
         return (
             f"{_VOIDED_REFUSAL}: the needs_input block citing {authorized_by} has "
             f"no following unblocked event; answer the card and unblock first"
         )
-    if after[-1]["kind"] != "unblocked":
+    if any(row["kind"] == "blocked" for row in after[first_unblock + 1:]):
         return (
             f"{_VOIDED_REFUSAL}: a blocked event follows the unblock of "
             f"{authorized_by}; only the card's latest owner block can be voided"

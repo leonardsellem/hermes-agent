@@ -582,10 +582,11 @@ OTHER_OWNER_CARD = "690d6dae-cd54-4d5a-8a6f-97dca9811c91"
 def _goal_cards_with_owner_blocks(monkeypatch, tmp_path, blocks, *, limit=2):
     """Isolated board with one re-claimed goal card per ``blocks`` entry.
 
-    ``blocks`` is a list of reason lists: each reason seeds one
-    ``blocked(kind=needs_input)`` -> ``unblocked`` pair, and the card is then
-    re-claimed so the *re-promoted* run owns it (the incident's shape: the
-    block was one run, the disposition another). Returns ``[(tid, run_id)]``.
+    ``blocks`` is a list of block lists: each entry is a reason string (a
+    ``needs_input`` block) or a ``(reason, kind)`` tuple, and seeds one
+    ``blocked`` -> ``unblocked`` pair; the card is then re-claimed so the
+    *re-promoted* run owns it (the incident's shape: the block was one run, the
+    disposition another). Returns ``[(tid, run_id)]``.
     ``limit`` lifts BLOCK_RECURRENCE_LIMIT when a card needs two owner blocks.
     """
     from pathlib import Path as _Path
@@ -605,16 +606,17 @@ def _goal_cards_with_owner_blocks(monkeypatch, tmp_path, blocks, *, limit=2):
     cards: list[tuple[str, int]] = []
     conn = kbc.connect()
     try:
-        for i, reasons in enumerate(blocks):
+        for i, specs in enumerate(blocks):
             tid = kb.create_task(
                 conn, title=f"goal-voided-{i}", assignee="test-worker",
                 body="Must achieve X.", goal_mode=True,
             )
-            for reason in reasons:
+            for spec in specs:
+                reason, kind = spec if isinstance(spec, tuple) else (spec, "needs_input")
                 assert kb.claim_task(conn, tid)
                 run = kb._current_run_id(conn, tid)
                 assert kb.block_task(
-                    conn, tid, reason=reason, kind="needs_input", expected_run_id=run)
+                    conn, tid, reason=reason, kind=kind, expected_run_id=run)
                 assert kb.unblock_task(conn, tid), "owner card answered -> unblocked"
             assert kb.claim_task(conn, tid), "re-promoted run claims the card"
             cards.append((tid, kb._current_run_id(conn, tid)))
@@ -730,6 +732,31 @@ def test_complete_goal_mode_voided_refuses_older_owner_card(monkeypatch, tmp_pat
         "outcome": "voided", "authorized_by": OTHER_OWNER_CARD, "disposition": _DISPOSITION,
     }))
     assert "not cited by this card's latest needs_input block" in d["error"]
+    assert "judge says no" not in d["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
+
+
+def test_complete_goal_mode_refuses_a_later_block_after_owner_unblock(monkeypatch, tmp_path):
+    """R2: a blocked event after the owner block's unblock refuses the void even
+    when a later unblock follows it — the predicate reads the whole sequence,
+    not only its last row."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    ((tid, run_id),) = _goal_cards_with_owner_blocks(
+        monkeypatch, tmp_path,
+        [[f"request_id {OWNER_CARD}", ("upstream flake", "transient")]])
+    calls: list[str] = []
+    _force_rejecting_judge(monkeypatch, calls)
+    _bind_worker(monkeypatch, tid, run_id)
+
+    d = json.loads(kt._handle_complete({
+        "summary": "executed the owner disposition",
+        "outcome": "voided", "authorized_by": OWNER_CARD, "disposition": _DISPOSITION,
+    }))
+    assert "a blocked event follows the unblock" in d["error"]
     assert "judge says no" not in d["error"]
     with kbc.connect() as conn:
         assert kb.get_task(conn, tid).status == "running"
