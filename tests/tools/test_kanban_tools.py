@@ -573,6 +573,235 @@ def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
         conn.close()
 
 
+# --- LS-4406: voided completion for a goal voided by an executed owner disposition ---
+
+OWNER_CARD = "ddcf36a3-a297-4b21-b799-87a2f205ee24"
+OTHER_OWNER_CARD = "690d6dae-cd54-4d5a-8a6f-97dca9811c91"
+
+
+def _goal_cards_with_owner_blocks(monkeypatch, tmp_path, blocks, *, limit=2):
+    """Isolated board with one re-claimed goal card per ``blocks`` entry.
+
+    ``blocks`` is a list of reason lists: each reason seeds one
+    ``blocked(kind=needs_input)`` -> ``unblocked`` pair, and the card is then
+    re-claimed so the *re-promoted* run owns it (the incident's shape: the
+    block was one run, the disposition another). Returns ``[(tid, run_id)]``.
+    ``limit`` lifts BLOCK_RECURRENCE_LIMIT when a card needs two owner blocks.
+    """
+    from pathlib import Path as _Path
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    home = tmp_path / ".hermes"
+    home.mkdir(exist_ok=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(kb, "BLOCK_RECURRENCE_LIMIT", limit)
+
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    cards: list[tuple[str, int]] = []
+    conn = kbc.connect()
+    try:
+        for i, reasons in enumerate(blocks):
+            tid = kb.create_task(
+                conn, title=f"goal-voided-{i}", assignee="test-worker",
+                body="Must achieve X.", goal_mode=True,
+            )
+            for reason in reasons:
+                assert kb.claim_task(conn, tid)
+                run = kb._current_run_id(conn, tid)
+                assert kb.block_task(
+                    conn, tid, reason=reason, kind="needs_input", expected_run_id=run)
+                assert kb.unblock_task(conn, tid), "owner card answered -> unblocked"
+            assert kb.claim_task(conn, tid), "re-promoted run claims the card"
+            cards.append((tid, kb._current_run_id(conn, tid)))
+    finally:
+        conn.close()
+    return cards
+
+
+def _force_rejecting_judge(monkeypatch, calls):
+    def mock_judge_goal(goal, last_response, *, timeout=30.0, subgoals=None):
+        calls.append(goal)
+        return "blocked", "judge says no", False, None, False  # verdict, reason, parse, wait, transport
+
+    monkeypatch.setattr("tools.kanban_tools.judge_goal", mock_judge_goal)
+    monkeypatch.setattr("tools.kanban_tools._goal_judge_available", lambda: True)
+
+
+def _bind_worker(monkeypatch, tid, run_id):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+
+_DISPOSITION = "LS-3430 set Canceled, replacement LS-4405 filed"
+
+
+def test_complete_goal_mode_voided_requires_owner_card(monkeypatch, tmp_path):
+    """R1/R2: a goal-mode card with no needs_input block citing the named owner
+    card is refused with the predicate's text — never a judge verdict — and
+    keeps its status."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    ((tid, run_id),) = _goal_cards_with_owner_blocks(monkeypatch, tmp_path, [[]])
+    calls: list[str] = []
+    _force_rejecting_judge(monkeypatch, calls)
+    _bind_worker(monkeypatch, tid, run_id)
+
+    d = json.loads(kt._handle_complete({
+        "summary": "executed the owner disposition",
+        "outcome": "voided", "authorized_by": OWNER_CARD, "disposition": _DISPOSITION,
+    }))
+    assert "voided completion refused" in d["error"]
+    assert "judge says no" not in d["error"]
+    assert calls == []
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
+
+
+def test_complete_goal_mode_voided_closes_after_unblocked_owner_card(monkeypatch, tmp_path):
+    """R1/R4: after the owner card is answered and the card unblocked, a voided
+    completion closes it — judge never consulted, the three values recorded on
+    the closing run and the ``completed`` event, the block counters reset."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    # Both citation forms the board has seen: `request_id <uuid>` and `request_id=<uuid>`.
+    cards = _goal_cards_with_owner_blocks(monkeypatch, tmp_path, [
+        [f"Owner decision live on Paraphe: request_id {OWNER_CARD} (external_id ls3430-obsolete)"],
+        [f"Owner decision live on Paraphe: request_id={OWNER_CARD} (external_id ls3430-obsolete)"],
+    ])
+    calls: list[str] = []
+    _force_rejecting_judge(monkeypatch, calls)
+
+    for tid, run_id in cards:
+        _bind_worker(monkeypatch, tid, run_id)
+        d = json.loads(kt._handle_complete({
+            "summary": "executed « Annuler + nouveau ticket »: LS-3430 Canceled, LS-4405 filed",
+            "outcome": "voided", "authorized_by": OWNER_CARD, "disposition": _DISPOSITION,
+        }))
+        assert d.get("ok") is True, d
+        with kbc.connect() as conn:
+            task = kb.get_task(conn, tid)
+            assert task.status == "done"
+            row = conn.execute("SELECT metadata FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+            meta = json.loads(row["metadata"])
+            assert (meta["outcome"], meta["authorized_by"], meta["disposition"]) == (
+                "voided", OWNER_CARD, _DISPOSITION)
+            completed = [e for e in kb.list_events(conn, tid) if e.kind == "completed"]
+            assert completed, "closing event recorded"
+            payload = completed[-1].payload
+            payload = json.loads(payload) if isinstance(payload, str) else payload
+            assert (payload["outcome"], payload["authorized_by"], payload["disposition"]) == (
+                "voided", OWNER_CARD, _DISPOSITION)
+            assert task.block_kind is None
+            assert task.block_recurrences == 0
+            loops = conn.execute(
+                "SELECT COUNT(*) FROM task_events WHERE task_id = ? "
+                "AND kind = 'block_loop_detected'", (tid,)).fetchone()[0]
+            assert loops == 0
+    assert calls == [], "the judge must never be consulted on a voided completion"
+
+
+def test_complete_goal_mode_voided_refuses_older_owner_card(monkeypatch, tmp_path):
+    """R2: only the card's LATEST needs_input block authorizes a void — an
+    older owner card already superseded by a newer one is refused."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    ((tid, run_id),) = _goal_cards_with_owner_blocks(
+        monkeypatch, tmp_path,
+        [[f"request_id {OTHER_OWNER_CARD}", f"request_id {OWNER_CARD}"]],
+        limit=5,
+    )
+    calls: list[str] = []
+    _force_rejecting_judge(monkeypatch, calls)
+    _bind_worker(monkeypatch, tid, run_id)
+
+    d = json.loads(kt._handle_complete({
+        "summary": "executed an older disposition",
+        "outcome": "voided", "authorized_by": OTHER_OWNER_CARD, "disposition": _DISPOSITION,
+    }))
+    assert "not cited by this card's latest needs_input block" in d["error"]
+    assert "judge says no" not in d["error"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
+
+
+def test_complete_goal_mode_voided_resets_block_recurrences(monkeypatch, tmp_path):
+    """R4: a voided completion clears the block counters the unblock leaves
+    behind, writes no block_loop_detected event and never routes to triage."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    ((tid, run_id),) = _goal_cards_with_owner_blocks(
+        monkeypatch, tmp_path, [[f"owner card request_id {OWNER_CARD}"]])
+    _force_rejecting_judge(monkeypatch, [])
+    _bind_worker(monkeypatch, tid, run_id)
+    with kbc.connect() as conn:
+        before = kb.get_task(conn, tid)
+        assert (before.block_kind, before.block_recurrences) == ("needs_input", 1)
+
+    d = json.loads(kt._handle_complete({
+        "summary": "executed the owner disposition",
+        "outcome": "voided", "authorized_by": OWNER_CARD, "disposition": _DISPOSITION,
+    }))
+    assert d.get("ok") is True, d
+    with kbc.connect() as conn:
+        after = kb.get_task(conn, tid)
+        assert (after.status, after.block_kind, after.block_recurrences) == ("done", None, 0)
+        kinds = [e.kind for e in kb.list_events(conn, tid)]
+        assert "block_loop_detected" not in kinds
+
+
+def test_goal_history_without_outcome_still_judged(monkeypatch, tmp_path):
+    """R1 non-goal: the same voided history does NOT let a plain completion
+    through — without ``outcome`` the judge still decides."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    ((tid, run_id),) = _goal_cards_with_owner_blocks(
+        monkeypatch, tmp_path, [[f"owner card request_id {OWNER_CARD}"]])
+    calls: list[str] = []
+    _force_rejecting_judge(monkeypatch, calls)
+    _bind_worker(monkeypatch, tid, run_id)
+
+    d = json.loads(kt._handle_complete({"summary": "the work is done, trust me"}))
+    assert "judge says no" in d["error"]
+    assert calls, "the judge was consulted for an ordinary completion"
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
+
+
+def test_goal_gate_messages_name_available_transitions(monkeypatch, tmp_path):
+    """R3: every goal-mode rejection names a transition the caller has, and
+    none points at `kanban_edit` (it is not a worker tool)."""
+    from tools import kanban_tools as kt
+
+    for tool, per_verdict in kt._GOAL_GATE_MESSAGES.items():
+        for verdict, text in per_verdict.items():
+            assert "kanban_edit" not in text, f"{tool}/{verdict}"
+            assert "kanban_complete" in text or "kanban_block" in text, f"{tool}/{verdict}"
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    assert tid
+    block_err = json.loads(kt._handle_block({"reason": "nothing to do"}))["error"]
+    schedule_err = json.loads(kt._handle_schedule({"reason": "later"}))["error"]
+    for text in (block_err, schedule_err):
+        assert "kanban_edit" not in text
+        assert 'outcome="voided"' in text or "kind in" in text
+        assert "kanban_complete" in text
+
+
 def test_schedule_exposed_to_codex_runtime_workers():
     """Codex app-server workers only reach Hermes tools named in EXPOSED_TOOLS."""
     from agent.transports.hermes_tools_mcp_server import EXPOSED_TOOLS

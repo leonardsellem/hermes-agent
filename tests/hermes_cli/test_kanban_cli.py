@@ -284,8 +284,117 @@ def test_run_slash_reclaim_running_task(kanban_home):
 
 
 # ---------------------------------------------------------------------------
-# /kanban specify — slash surface (same entry point CLI + gateway use)
+# LS-4406 — voided completion from the operator CLI (R5)
 # ---------------------------------------------------------------------------
+
+OWNER_CARD = "ddcf36a3-a297-4b21-b799-87a2f205ee24"
+
+
+def _ready_goal_card_with_history(reasons):
+    """A goal-mode card back in ``ready`` (no live run) whose latest
+    ``needs_input`` block already carries the owner citation and was unblocked."""
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(
+            conn, title="goal voided by the owner", body="Must achieve X.", goal_mode=True)
+        for reason in reasons:
+            assert kb.claim_task(conn, tid)
+            run = kb._current_run_id(conn, tid)
+            assert kb.block_task(conn, tid, reason=reason, kind="needs_input",
+                                 expected_run_id=run)
+            assert kb.unblock_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
+    return tid
+
+
+def test_cli_complete_voided_closes_after_owner_answer(kanban_home, monkeypatch):
+    """R5: the operator closes a goal-mode card as voided after the cited owner
+    card was answered — same metadata/payload as the tool path, no archive."""
+    monkeypatch.setenv("HERMES_PROFILE", "operator")
+    # A rejecting judge that must never be consulted on the voided path.
+    monkeypatch.setattr(
+        kc, "_goal_mode_handoff_rejection",
+        lambda task, evidence: ("blocked", "judge says no"))
+
+    tid = _ready_goal_card_with_history([f"Owner decision live on Paraphe: request_id {OWNER_CARD}"])
+    out = kc.run_slash(
+        f"complete {tid} --outcome voided --authorized-by {OWNER_CARD} "
+        "--disposition 'LS-3430 set Canceled, replacement LS-4405 filed' "
+        "--summary 'executed the owner disposition'")
+    assert "Completed" in out, out
+
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, tid)
+        assert task.status == "done"
+        run = kb.latest_run(conn, tid)
+        meta = run.metadata if isinstance(run.metadata, dict) else json.loads(run.metadata or "{}")
+        assert meta["outcome"] == "voided"
+        assert meta["authorized_by"] == OWNER_CARD
+        assert meta["disposition"].startswith("LS-3430 set Canceled")
+        kinds = [e.kind for e in kb.list_events(conn, tid)]
+        assert "archived" not in kinds
+        closed = [e for e in kb.list_events(conn, tid) if e.kind == "completed"][-1].payload
+        if isinstance(closed, str):
+            closed = json.loads(closed)
+        assert (closed["outcome"], closed["authorized_by"]) == ("voided", OWNER_CARD)
+
+
+def test_cli_complete_voided_refuses_unproven_authority(kanban_home, monkeypatch):
+    """R2/R5 refusal table: none of these rows closes the card, and none leaks a
+    judge verdict as the reason."""
+    monkeypatch.setenv("HERMES_PROFILE", "operator")
+    monkeypatch.setattr(
+        kc, "_goal_mode_handoff_rejection",
+        lambda task, evidence: ("blocked", "judge says no"))
+
+    with kbc.connect_closing() as conn:
+        plain = kb.create_task(conn, title="not a goal card")
+        no_history = kb.create_task(conn, title="goal, never blocked", goal_mode=True)
+    open_parent = _ready_goal_card_with_history([f"request_id {OWNER_CARD}"])
+    unlinked = _ready_goal_card_with_history([f"request_id {OWNER_CARD}"])
+    with kbc.connect_closing() as conn:
+        parent2 = kb.create_task(conn, title="open parent")
+        kb.link_tasks(conn, parent_id=parent2, child_id=open_parent)
+
+    cases = [
+        (plain, f"--authorized-by {OWNER_CARD} --disposition 'x' --summary 'y'",
+         "not goal_mode"),
+        (no_history, f"--authorized-by {OWNER_CARD} --disposition 'x' --summary 'y'",
+         "has no needs_input block"),
+        (open_parent, f"--authorized-by {OWNER_CARD} --disposition 'x' --summary 'y'",
+         parent2),
+        (open_parent, f"--authorized-by {OWNER_CARD} --disposition '' --summary 'y'",
+         "--disposition"),
+        (unlinked, "--authorized-by not-a-uuid --disposition 'x' --summary 'y'",
+         "canonical UUID"),
+    ]
+    for tid, flags, expected in cases:
+        out = kc.run_slash(f"complete {tid} --outcome voided {flags}")
+        assert expected in out, (tid, expected, out)
+        assert "judge says no" not in out, (tid, out)
+        with kbc.connect_closing() as conn:
+            assert kb.get_task(conn, tid).status != "done", (tid, out)
+
+
+def test_cli_goal_gate_hints_name_available_transitions(kanban_home, monkeypatch):
+    """R3: the CLI completion and review hints name the voided path and an
+    admitted block kind, and never point at Kanban edit (not a worker verb)."""
+    monkeypatch.setenv("HERMES_PROFILE", "operator")
+    monkeypatch.setattr(
+        kc, "_goal_mode_handoff_rejection",
+        lambda task, evidence: ("blocked", "judge says no"))
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="goal card", goal_mode=True, body="Must achieve X.")
+
+    for command in (f"complete {tid} --summary 'done, trust me'",
+                    f"request-review {tid} --summary 'done, trust me'"):
+        out = kc.run_slash(command)
+        assert "judge says no" in out, (command, out)
+        assert "kanban edit" not in out and "kanban_edit" not in out, (command, out)
+        assert "outcome voided" in out, (command, out)
+        assert "kanban block" in out, (command, out)
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, tid).status == "ready"
+
 
 
 # ---------------------------------------------------------------------------

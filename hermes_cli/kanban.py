@@ -907,21 +907,39 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(raw_meta)
     if rc:
         return rc
+    outcome = getattr(args, "outcome", None) or "done"
+    authorized_by = _stripped_or_none(getattr(args, "authorized_by", None))
+    disposition = _stripped_or_none(getattr(args, "disposition", None))
+    if outcome == "voided":
+        if not authorized_by or not disposition:
+            return _err("kanban: --outcome voided requires --authorized-by <owner request_id> "
+                        "and --disposition \"<what the run executed>\"", 2)
+        if len(ids) > 1:
+            return _err("kanban: --outcome voided completes one card at a time", 2)
     fail_msg: dict[str, str] = {}
     with kbc.connect_closing() as conn:
         def op(tid):
-            gate_err = _goal_gate_error(
-                conn, tid, (summary or args.result or "").strip(), "completion",
-                "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
-                "Provide evidence matching the task's acceptance criteria.")
-            if gate_err:
-                fail_msg[tid] = gate_err
-                return False
+            if outcome != "voided":
+                gate_err = _goal_gate_error(
+                    conn, tid, (summary or args.result or "").strip(), "completion",
+                    "If an owner disposition already voided this goal, close it with kanban "
+                    "complete --outcome voided --authorized-by <owner request_id> "
+                    "--disposition \"<what was executed>\"; otherwise record the block with "
+                    "kanban block.",
+                    "Provide evidence matching the task's acceptance criteria.")
+                if gate_err:
+                    fail_msg[tid] = gate_err
+                    return False
             fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
             try:
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
                                         expected_run_id=_worker_run_id_for(tid),
-                                        force=bool(getattr(args, "force", False)))
+                                        force=bool(getattr(args, "force", False)),
+                                        outcome=outcome if outcome == "voided" else None,
+                                        authorized_by=authorized_by, disposition=disposition)
+            except kb.VoidedAuthorizationError as voided_err:
+                fail_msg[tid] = f"cannot complete {tid}: {voided_err}"
+                return False
             except kb.LiveClaimError:
                 fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
                                  f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
@@ -1041,7 +1059,9 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
         gate_err = _goal_gate_error(
             conn, tid, summary or "", "review handoff",
-            "Record the block with kanban block instead of requesting review.",
+            "If an owner disposition already voided this goal, close it with kanban complete "
+            "--outcome voided --authorized-by <owner request_id> --disposition "
+            "\"<what was executed>\"; otherwise record the block with kanban block.",
             "Provide acceptance evidence matching the task.")
         if gate_err:
             return _err(gate_err)

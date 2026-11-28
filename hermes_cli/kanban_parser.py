@@ -303,6 +303,18 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        _arg("--outcome", choices=["done", "voided"],
+             help="Completion kind. 'done' (default) is the ordinary, judge-gated close. "
+                  "'voided' closes a goal-mode card whose goal an owner disposition "
+                  "already voided: the deliverable never existed, so the card records "
+                  "the cited owner card and the executed disposition instead."),
+        _arg("--authorized-by", dest="authorized_by", metavar="UUID",
+             help="Owner card request_id (canonical UUID) that voided the goal. Required "
+                  "with --outcome voided; must be cited by the card's latest needs_input "
+                  "block, which an unblock must follow."),
+        _arg("--disposition",
+             help="What the run executed for that owner decision (e.g. "
+                  "'LS-3430 set Canceled, LS-4405 filed'). Required with --outcome voided."),
     ], help="Mark one or more tasks done"),
     _cmd("edit", [
         _TASK_ID,

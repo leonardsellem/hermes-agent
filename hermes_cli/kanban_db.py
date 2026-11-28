@@ -2637,13 +2637,95 @@ def _claim_is_live(trow) -> bool:
     )
 
 
+class VoidedAuthorizationError(ValueError):
+    """``complete_task`` refused a voided completion: the board cannot prove the
+    goal was voided by an executed owner disposition. Raised before any write,
+    so the card keeps its status. A ``ValueError`` so tool handlers treat it as
+    recoverable."""
+
+
+_VOIDED_REFUSAL = "voided completion refused"
+# Canonical 8-4-4-4-12 UUID; a Paraphe/owner request_id is exactly this shape.
+_CANONICAL_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+
+
+def _voided_authorization_error(
+    conn: sqlite3.Connection, task_id: str, authorized_by: str,
+) -> Optional[str]:
+    """Board-only predicate for a voided completion; ``None`` when it holds.
+
+    The card's **latest** ``blocked`` event whose payload ``kind`` is
+    ``needs_input`` must cite ``authorized_by`` as a UUID token, an
+    ``unblocked`` event must follow it, and no ``blocked`` event may follow
+    that unblock. Three board facts only: core has no Paraphe or Linear client,
+    so this is auditability, not proof of execution.
+    """
+    rows = conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? "
+        "AND kind IN ('blocked', 'unblocked') ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    block_at: Optional[int] = None
+    block_reason = ""
+    for i, row in enumerate(rows):
+        if row["kind"] != "blocked":
+            continue
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("kind") == "needs_input":
+            block_at, block_reason = i, str(payload.get("reason") or "")
+    if block_at is None:
+        return (
+            f"{_VOIDED_REFUSAL}: {task_id} has no needs_input block to be released "
+            f"from; the card must first wait on the owner card, then be unblocked"
+        )
+    # UUID boundaries: `request_id <uuid>` and `request_id=<uuid>` both match,
+    # a longer hex run around the token does not.
+    token = re.compile(
+        rf"(?<![0-9a-fA-F-]){re.escape(authorized_by)}(?![0-9a-fA-F-])"
+    )
+    if not token.search(block_reason):
+        return (
+            f"{_VOIDED_REFUSAL}: owner card {authorized_by} is not cited by this "
+            f"card's latest needs_input block"
+        )
+    after = rows[block_at + 1:]
+    if not any(row["kind"] == "unblocked" for row in after):
+        return (
+            f"{_VOIDED_REFUSAL}: the needs_input block citing {authorized_by} has "
+            f"no following unblocked event; answer the card and unblock first"
+        )
+    if after[-1]["kind"] != "unblocked":
+        return (
+            f"{_VOIDED_REFUSAL}: a blocked event follows the unblock of "
+            f"{authorized_by}; only the card's latest owner block can be voided"
+        )
+    return None
+
+
 def complete_task(
     conn: sqlite3.Connection, task_id: str, *, result: Optional[str] = None,
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
+    outcome: Optional[str] = None, authorized_by: Optional[str] = None,
+    disposition: Optional[str] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
+
+    ``outcome="voided"`` closes a goal-mode card whose goal an owner
+    disposition already voided. It requires ``authorized_by`` (the owner card's
+    canonical UUID) and a non-empty ``disposition``, is refused on a ``blocked``
+    card, and is authorized by the board predicate alone —
+    :func:`_voided_authorization_error`: the card's latest ``needs_input`` block
+    cited that UUID and an ``unblocked`` event followed with no later block.
+    The three values are recorded verbatim on the closing run's metadata and in
+    the ``completed`` event payload. Everything else (parents, status set,
+    evidence, block_kind/block_recurrences reset) rides the existing kernel.
 
     ``ready`` is accepted for manual CLI completion, ``review`` for human
     approval. A ``running`` task under a live claim is only completed with
@@ -2664,6 +2746,37 @@ def complete_task(
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
+    if outcome == "voided":
+        task = get_task(conn, task_id)
+        if task is None or not task.goal_mode:
+            raise VoidedAuthorizationError(
+                f"{_VOIDED_REFUSAL}: a voided completion only closes a goal_mode card; "
+                f"{task_id} is not goal_mode"
+            )
+        if not authorized_by or not _CANONICAL_UUID_RE.fullmatch(authorized_by):
+            raise VoidedAuthorizationError(
+                f"{_VOIDED_REFUSAL}: authorized_by must be the owner card's canonical "
+                f"UUID (got {authorized_by!r})"
+            )
+        if not (disposition or "").strip():
+            raise VoidedAuthorizationError(
+                f"{_VOIDED_REFUSAL}: disposition must describe the owner disposition "
+                f"this run executed"
+            )
+        if task.status == "blocked":
+            raise VoidedAuthorizationError(
+                f"{_VOIDED_REFUSAL}: {task_id} is blocked; answer the owner card, "
+                f"unblock the card, then complete it as voided"
+            )
+        predicate_error = _voided_authorization_error(conn, task_id, authorized_by)
+        if predicate_error:
+            raise VoidedAuthorizationError(predicate_error)
+        metadata = {
+            **(metadata if isinstance(metadata, dict) else {}),
+            "outcome": "voided",
+            "authorized_by": authorized_by,
+            "disposition": disposition,
+        }
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
@@ -2857,6 +2970,11 @@ def _completed_event_payload(
         cleaned = _cleaned_artifact_paths(metadata)
         if cleaned:
             payload["artifacts"] = cleaned
+        # A voided closure is auditable from the event itself: the owner card it
+        # was released by and the disposition the run executed.
+        for key in ("outcome", "authorized_by", "disposition"):
+            if metadata.get(key):
+                payload[key] = metadata[key]
     return payload
 
 
