@@ -123,6 +123,28 @@ KANBAN_COMPLETE_SCHEMA = _schema(
                 "possible; this exists for compatibility with "
                 "callers that still set --result on the CLI."
         )),
+        "outcome": {
+            "type": "string",
+            "enum": ["done", "voided"],
+            "description": (
+                "``done`` (default) is the ordinary completion and stays judge-gated "
+                "on a goal-mode card. ``voided`` closes a goal-mode card whose goal an "
+                "owner disposition already voided: it records the cited owner card and "
+                "the executed disposition instead of claiming the deliverable exists, "
+                "and it bypasses the judge only when the board proves the owner block "
+                "was answered."
+            ),
+        },
+        "authorized_by": _prop("string", (
+                "Owner card request_id (canonical UUID) that voided the goal. Required "
+                "with ``outcome=\"voided\"``; must be cited by the card's latest "
+                "``needs_input`` block, which must be followed by an ``unblocked`` event."
+        )),
+        "disposition": _prop("string", (
+                "What this run executed for that owner decision (e.g. \"LS-3430 set "
+                "Canceled, replacement LS-4405 filed\"). Required, non-empty, with "
+                "``outcome=\"voided\"``; recorded verbatim."
+        )),
         "created_cards": {
             "type": "array",
             "items": {"type": "string"},

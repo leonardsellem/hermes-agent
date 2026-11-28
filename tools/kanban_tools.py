@@ -483,19 +483,28 @@ _GOAL_GATE_MESSAGES = {
     "kanban_complete": {
         "blocked": (
             "Goal completion rejected: judge ruled the goal unachievable — {reason}. The task "
-            "will NOT complete silently. Either re-scope the task with kanban_edit, or record "
-            "the block with kanban_block and hand the decision to a human / reviewer."),
+            "will NOT complete silently. If an owner disposition already voided this goal, close "
+            "it with kanban_complete(outcome=\"voided\", authorized_by=\"<owner request_id>\", "
+            "disposition=\"<what was executed>\"); otherwise record the block with "
+            "kanban_block(kind=\"needs_input\") and hand the decision to a human / reviewer."),
         "continue": (
             "Goal completion rejected by judge: {reason}. To proceed, either: (1) provide "
-            "explicit acceptance evidence in your summary matching the task's criteria, or (2) "
-            "create continuation tasks with parents=[{tid}] and keep this task alive.")},
+            "explicit acceptance evidence in your summary matching the task's criteria, (2) "
+            "create continuation tasks with parents=[{tid}] and keep this task alive, or (3) "
+            "if an owner disposition already voided this goal, close it with "
+            "kanban_complete(outcome=\"voided\", authorized_by=\"<owner request_id>\", "
+            "disposition=\"<what was executed>\").")},
     "kanban_request_review": {
         "blocked": (
-            "Goal review handoff rejected: judge ruled the goal unachievable — {reason}. "
-            "Record the block with kanban_block instead of requesting review."),
+            "Goal review handoff rejected: judge ruled the goal unachievable — {reason}. If an "
+            "owner disposition already voided this goal, kanban_complete(outcome=\"voided\", "
+            "authorized_by=\"<owner request_id>\", disposition=\"<what was executed>\") closes "
+            "it; otherwise record the block with kanban_block(kind=\"needs_input\")."),
         "continue": (
             "Goal review handoff rejected by judge: {reason}. Provide acceptance evidence "
-            "matching the card before requesting review.")}}
+            "matching the card before requesting review, or — if an owner disposition already "
+            "voided this goal — close it with kanban_complete(outcome=\"voided\", "
+            "authorized_by=\"<owner request_id>\", disposition=\"<what was executed>\").")}}
 
 
 def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
@@ -747,6 +756,11 @@ def _handle_complete(args: dict, **kw) -> str:
     tid = _worker_guard("kanban_complete", args)
     summary = _redact_opt(args.get("summary"))
     result = _redact_opt(args.get("result"))
+    outcome = args.get("outcome")
+    _check(outcome in (None, "done", "voided"),
+           "outcome must be 'done' (default) or 'voided'")
+    authorized_by = _redact_opt(args.get("authorized_by"))
+    disposition = _redact_opt(args.get("disposition"))
     metadata = args.get("metadata")
     if isinstance(metadata, dict):
         metadata = _redact_metadata(metadata)
@@ -763,11 +777,22 @@ def _handle_complete(args: dict, **kw) -> str:
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
-        _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
+        # A voided completion is not a claim that the deliverable exists: the board
+        # predicate in complete_task authorizes it, so the judge is never consulted.
+        if outcome != "voided":
+            _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
         try:
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
-                created_cards=created_cards, expected_run_id=_worker_run_id(tid))
+                created_cards=created_cards, expected_run_id=_worker_run_id(tid),
+                outcome=outcome if outcome == "voided" else None,
+                authorized_by=authorized_by, disposition=disposition)
+        except kb.VoidedAuthorizationError as voided_err:
+            # Predicate refusal, raised before any write: the card keeps its status
+            # and the worker can fix the citation or record the block instead.
+            return tool_error(
+                f"kanban_complete refused: {voided_err}. Your task is still in-flight "
+                f"(no state change); the card was not completed.")
         except kb.ArtifactPreservationError as artifact_err:
             # Structured rejection — surface the phantom ids so the worker can retry with a corrected list
             # or drop the field. Audit event already landed in the DB. The task itself was NOT mutated (the
@@ -849,9 +874,11 @@ def _handle_block(args: dict, **kw) -> str:
         task = kb.get_task(conn, tid)
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "
-               f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
-               f"finished or cannot proceed for another reason, call kanban_complete instead — "
-               f"the completion judge will evaluate it.")
+               f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). Use kanban_block with an "
+               f"admitted kind for a genuine external blocker; if an owner disposition this run "
+               f"executed voided the goal, close the card with "
+               f"kanban_complete(outcome=\"voided\", authorized_by=\"<owner request_id>\", "
+               f"disposition=\"<what was executed>\").")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
@@ -881,7 +908,9 @@ def _handle_schedule(args: dict, **kw) -> str:
         _check(not (task and task.goal_mode),
                "goal_mode tasks cannot be scheduled: use kanban_block with kind "
                f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
+               "blocker, or kanban_complete — with outcome=\"voided\" when an owner "
+               "disposition already voided this goal — so the completion judge can "
+               "evaluate it.")
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
