@@ -593,6 +593,8 @@ class SessionListRow:
     model: Optional[str]
     hidden: bool
     archived: bool
+    # The surface that created a ``source='local'`` row (tui/cli/acp), when recorded.
+    created_source: Optional[str] = None
 
 
 @dataclass(frozen=True, slots=True)
