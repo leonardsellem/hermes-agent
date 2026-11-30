@@ -1430,6 +1430,8 @@ describe('createGatewayEventHandler', () => {
     ctx.gateway.rpc = vi.fn(async () => {
       throw new Error('cold start')
     })
+    // The pre-session catalog refresh runs on the bound gateway request, not the user RPC path.
+    ctx.gateway.gw.request.mockRejectedValue(new Error('cold start'))
 
     const onEvent = createGatewayEventHandler(ctx)
 
