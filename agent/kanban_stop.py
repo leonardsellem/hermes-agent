@@ -9,6 +9,9 @@ instead of exiting.
 from __future__ import annotations
 
 import os
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from agent.delegation_context import owned_kanban_task
@@ -61,6 +64,26 @@ def session_called_kanban_terminal(messages: Iterable[dict] | None) -> bool:
     return False
 
 
+def _card_status(task_id: str) -> Optional[str]:
+    """The card's real status on the dispatcher-pinned board, ``None`` when unreadable.
+
+    A plugin (``kanban-void-goal``) can close a goal card as voided without going
+    through ``_TERMINAL_KANBAN_TOOLS``, so the transcript alone cannot tell that the
+    worker has nothing left to hand off. Read-only, and the pin is the authority — a
+    missing or unreadable board returns ``None`` so the guard stays on.
+    """
+    pinned = (os.environ.get("HERMES_KANBAN_DB") or "").strip()
+    if not pinned:
+        return None
+    try:
+        uri = Path(pinned).absolute().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
+            row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    except Exception:
+        return None
+    return str(row[0]) if row else None
+
+
 def build_kanban_stop_nudge(
     *,
     messages: Iterable[dict] | None = None,
@@ -78,14 +101,20 @@ def build_kanban_stop_nudge(
         return None
 
     tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
-    # The transcript is the status source: this text is only reached when the session made no
-    # handoff call, so it never tells a worker to close a card it already sent to review.
+    # The board, not the transcript, owns "is there still a card to hand off": a card
+    # closed by a plugin (``kanban_void_goal``) nags the worker that already ended it.
+    status = _card_status(tid)
+    if status is not None and status != "running":
+        return None
+    state = f"`{status}`" if status else "open"
+    # Reached only when the transcript holds no handoff call and the board has no
+    # non-running status to read, so it never tells a worker to close a finished card.
     return (
         "[System: You are a Hermes kanban worker. A plain-text reply is NOT a "
         "terminal state for the board.\n\n"
         f"Task `{tid}` has not been handed off: this session made no terminal board "
         "call (`kanban_complete` / `kanban_request_review` / `kanban_block`). Ending now "
-        "causes a protocol violation (clean exit with the card still `running`).\n\n"
+        f"causes a protocol violation (clean exit with the card still {state}).\n\n"
         "Do this immediately in your next response — do not narrate intent:\n"
         "1. Finish any remaining deliverable (write the required file(s) now).\n"
         "2. Call `kanban_complete(summary=..., artifacts=[...])` if the work is done "
