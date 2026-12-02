@@ -23,7 +23,34 @@ def _pm_generation_dirs(prefixes) -> set[Path]:
     return found
 
 
-_INTERPRETER_PREFIXES = tuple({
+_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _worktree_git_dir() -> Path | None:
+    """The checkout's git metadata dir when it is a linked worktree living under the real home.
+
+    In a linked worktree ``<checkout>/.git`` is a FILE naming
+    ``<common>/.git/worktrees/<name>``; ``hermes_bootstrap`` probes that path for a
+    half-finished update, and the probe is VCS metadata, not Hermes state. None in a normal
+    checkout (``.git`` is a directory there).
+    """
+    entry = _CHECKOUT_ROOT / ".git"
+    try:
+        if not entry.is_file():
+            return None
+        target = entry.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not target.startswith("gitdir:"):
+        return None
+    git_dir = Path(target.split(":", 1)[1].strip())
+    return git_dir if git_dir.is_absolute() else (entry.parent / git_dir)
+
+
+# Paths that are never Hermes state, so reads under them are allowed: the interpreter's own
+# installation (with its PM generations), the checkout, and a linked worktree's git metadata.
+_WORKTREE_GIT_DIR = _worktree_git_dir()
+_EXEMPT_PREFIXES = tuple({
     Path(p).resolve() for p in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix)
 } | {
     # A PM-activated developer shell runs sys.prefix's python against a dependency generation
@@ -41,15 +68,14 @@ _INTERPRETER_PREFIXES = tuple({
     # INSTALL_DIR=$HERMES_HOME/hermes-agent). Reading test data, sources for tracebacks, or the
     # checkout's own .venv is not Hermes state; without this every run from a default install
     # trips on its first traceback.
-    Path(__file__).resolve().parent.parent,
-})
+    _CHECKOUT_ROOT,
+} | ({_WORKTREE_GIT_DIR} if _WORKTREE_GIT_DIR is not None else set()))
 # The same prefixes as plain strings for the check() fast path. PurePath comparison folds case on
 # Windows; ``os.path.normcase`` (identity on POSIX) reproduces that for string compares. Prefixes
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
-_INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+_EXEMPT_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _EXEMPT_PREFIXES)
 # pm.environments._payload_manifest probes the sealed payload's manifest beside the checkout.
-_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
 _PAYLOAD_MANIFEST = _normcase(os.fspath(_CHECKOUT_ROOT.parent / "manifest.json"))
 
 
@@ -120,10 +146,11 @@ class HomeIOGuard:
                 entries = self._path_entries(path, cwd)
                 if os.path.dirname(absolute) in entries or any(_contains(absolute, entry) for entry in entries):
                     return
-            # The interpreter's own installation (a PM-managed python under ~/.hermes/tools):
-            # stdlib source reads (linecache, traceback) are not Hermes state either, nor is
-            # realpath() walking up through its ancestors.
-            for prefix in _INTERPRETER_PREFIX_STRS:
+            # Paths that are never Hermes state: the interpreter installation (a PM-managed python
+            # under ~/.hermes/tools), the checkout, and a linked worktree's git metadata. Stdlib
+            # source reads (linecache, traceback) are not Hermes state either, nor is realpath()
+            # walking up through its ancestors.
+            for prefix in _EXEMPT_PREFIX_STRS:
                 if _within(absolute, prefix) or (metadata and _contains(absolute, prefix)):
                     return
             # Check the lexical path first: resolving must not probe a protected
@@ -136,7 +163,7 @@ class HomeIOGuard:
             if metadata and resolved in roots:
                 return
             # A fixture symlink to the running interpreter resolves into its installation.
-            for prefix in _INTERPRETER_PREFIX_STRS:
+            for prefix in _EXEMPT_PREFIX_STRS:
                 if _within(resolved, prefix):
                     return
             for root in roots:
