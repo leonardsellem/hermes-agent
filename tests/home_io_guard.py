@@ -48,6 +48,9 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+# pm.environments._payload_manifest probes the sealed payload's manifest beside the checkout.
+_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+_PAYLOAD_MANIFEST = _normcase(os.fspath(_CHECKOUT_ROOT.parent / "manifest.json"))
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -100,6 +103,9 @@ class HomeIOGuard:
                 return
             resolved = self._refuse_installed_app_change(value, absolute) if destructive else None
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
+            # Install metadata, not Hermes state: allow the exact non-symlink manifest read.
+            if not destructive and absolute == _PAYLOAD_MANIFEST and _normcase(os.path.realpath(absolute)) == absolute:
+                return
             # Resolving the root itself (get_default_hermes_root's relative_to
             # probe) reads no state; only its contents are guarded.
             if metadata and absolute in roots:
