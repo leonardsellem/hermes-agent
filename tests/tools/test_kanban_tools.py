@@ -395,7 +395,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
 
     # Mock the judge to reject the completion. The gate only runs when a
     # judge is reachable, so force the availability probe True as well.
-    def mock_judge_goal(goal, last_response, *, timeout=30.0, subgoals=None):
+    def mock_judge_goal(goal, last_response, *, timeout=30.0, subgoals=None, **_kw):
         # Match the real judge_goal contract:
         # (verdict, reason, parse_failed, wait_directive, transport_failed)
         return "continue", "missing verification evidence", False, None, False
@@ -418,6 +418,103 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
         assert task.status == "running"  # Should still be running, not done
     finally:
         conn2.close()
+
+
+def test_complete_goal_mode_judges_the_cards_own_done_clause(monkeypatch, tmp_path):
+    """The gate must hand the judge the card as a card (``kanban_card=True``).
+
+    Regression for the live refusal: the card's Done clause read "the ticket reads
+    `Done in Dev` with its production record" and the state was reached, but the gate
+    sent the card to the generic /goal judge, which demanded a later (production) stage.
+    """
+    from pathlib import Path as _Path
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(
+            conn, title="UPX-9999 todo", assignee="test-worker", goal_mode=True,
+            body=("Implement UPX-9999 until it passes Jude. " + "Scope. " * 400
+                  + "\nDone when the ticket reads `Done in Dev` with its production record."),
+        )
+        kb.claim_task(conn, tid)
+        run_id = kb._current_run_id(conn, tid)
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    seen: dict = {}
+
+    def mock_judge_goal(goal, last_response, **kw):
+        seen["goal"], seen["evidence"] = goal, last_response
+        seen.update(kw)
+        return "done", "the card's named terminal state is documented", False, None, False
+
+    monkeypatch.setattr("tools.kanban_tools.judge_goal", mock_judge_goal)
+    monkeypatch.setattr("tools.kanban_tools._goal_judge_available", lambda: True)
+
+    out = json.loads(kt._handle_complete({
+        "summary": "linear-ls read-back: UPX-9999 reads `Done in Dev` with its "
+                   "`linear-gate:v1` production record; merge 46f532f2 is on origin/dev."}))
+    assert out.get("ok") is True, out
+    assert seen.get("kanban_card") is True
+    assert "Done when the ticket reads" in seen["goal"]
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "done"
+
+
+def test_complete_goal_mode_still_refuses_a_handoff_that_asks_the_human(monkeypatch, tmp_path):
+    """A handoff whose remaining step belongs to the owner is a refusal, not a completion."""
+    from pathlib import Path as _Path
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(
+            conn, title="UPX-9999 todo", assignee="test-worker", goal_mode=True,
+            body="Done when the ticket reads `Done in Dev` with its production record.")
+        kb.claim_task(conn, tid)
+        run_id = kb._current_run_id(conn, tid)
+    finally:
+        conn.close()
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    monkeypatch.setattr(
+        "tools.kanban_tools.judge_goal",
+        lambda goal, last_response, **kw: (
+            "blocked", "the remaining step needs the owner's production decision", False, None, False),
+    )
+    monkeypatch.setattr("tools.kanban_tools._goal_judge_available", lambda: True)
+
+    out = json.loads(kt._handle_complete({
+        "summary": "Dev work is done; the owner must now approve the production promotion."}))
+    assert "Goal completion rejected" in out.get("error", "")
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "running"
 
 
 def test_block_happy_path(worker_env):
@@ -535,18 +632,41 @@ def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path):
         conn.close()
 
 
-def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
-    """`capability` / `transient` are valid kinds in general but must not
-    let a goal_mode worker exit the loop without going through the judge."""
+def test_block_goal_mode_parks_on_a_named_capability_blocker(monkeypatch, tmp_path):
+    """A named, evidenced external wall is a legal stop for a goal_mode card.
+
+    Regression: a card waiting on an owner envelope (0.3840 USD) had no legal park —
+    `kanban_schedule` is refused and the block gate only admitted dependency/needs_input —
+    so it looped, timed out and burned a worker slot until a decision landed.
+    """
     from tools import kanban_tools as kt
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
 
     tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
-    for kind in ("capability", "transient"):
-        out = kt._handle_block({"reason": "blocked", "kind": kind})
-        d = json.loads(out)
-        assert "error" in d, f"kind={kind} should be rejected for goal_mode"
+    d = json.loads(kt._handle_block({
+        "reason": "Epic waits on the owner envelope of 0.3840 USD — an external money "
+                  "decision no agent can resolve; nothing else is actionable.",
+        "kind": "capability",
+    }))
+    assert d.get("ok") is True, d
+    assert d.get("block_kind") == "capability"
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert kb.get_task(conn, tid).block_kind == "capability"
+
+
+def test_block_goal_mode_rejects_transient_kind(monkeypatch, tmp_path):
+    """`transient` is not a blocker: it must not park a goal_mode card out of the loop."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    tid = _make_goal_mode_worker_env(monkeypatch, tmp_path)
+    out = kt._handle_block({"reason": "flaky CI, may clear", "kind": "transient"})
+    d = json.loads(out)
+    assert "error" in d
+    assert "goal_mode" in d["error"]
 
     conn = kbc.connect()
     try:

@@ -37,6 +37,9 @@ DEFAULT_JUDGE_TIMEOUT = 30.0
 DEFAULT_JUDGE_MAX_TOKENS = 4096
 # Cap how much of the last response we send to the judge.
 _JUDGE_RESPONSE_SNIPPET_CHARS = 4000
+# The card's Done clause is the judge's criterion, so it gets its own window instead of the
+# generic 2000-char goal truncation that cut every UPX clause away (see kanban_done_clause).
+_JUDGE_DONE_CLAUSE_CHARS = 4000
 # Consecutive judge *parse* failures (empty / non-JSON) before the loop auto-pauses and points at
 # the goal_judge config. API/transport errors do NOT count — those are tracked separately below.
 # Guards against small models that cannot follow the strict JSON contract burning the whole budget.
@@ -233,6 +236,64 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
     "return BLOCKED with the reason describing the block.\n"
     "- Otherwise the goal is NOT done — CONTINUE.\n\n"
     "Is the goal satisfied per its completion contract — done, blocked, continue, or wait?"
+)
+
+# ── Kanban card handoff judge ─────────────────────────────────────────
+# A card carries its own Done clause ("Done when ..."), often naming a terminal state of an
+# external system. The generic /goal rubric asks for "the final deliverable", which on a card
+# demands a later lifecycle stage (production proof where the card closes at `Done in Dev`) or
+# re-creates an earlier one the ticket already passed (`Ready to pick` on a `Done` ticket).
+# And the generic path truncated the goal text at 2000 chars — every UPX Done clause starts
+# past 2700 — so the clause it was supposed to judge never reached the model.
+_DONE_CLAUSE_RE = re.compile(r"\bDone\s+(?:when|means)\b|\bDone\s*[:=]", re.IGNORECASE)
+
+
+def kanban_done_clause(body: str) -> str:
+    """The card's own Done clause, from its marker to the end of the body.
+
+    To the end on purpose: the clause runs through its descendants and closeout obligations,
+    and every shorter terminator (`;`, a period inside backticks) also occurs inside it.
+    Empty string when the card names no clause.
+    """
+    match = _DONE_CLAUSE_RE.search(body or "")
+    return body[match.start():].strip() if match else ""
+
+
+KANBAN_JUDGE_SYSTEM_PROMPT = (
+    "You are the completion judge for one Kanban card. You receive the card text, "
+    "the card's own Done clause, and the worker's handoff evidence (its completion "
+    "or review summary). The Done clause is the ONLY acceptance criterion; the rest "
+    "of the card is scope and process, not extra completion criteria.\n\n"
+    "DONE — the evidence documents the exact state the Done clause names. The clause "
+    "may name a terminal state of an external system (a tracker state such as "
+    "`Done in Dev`, a merged commit, a release record, a ticket comment, a read-back). "
+    "Evidence means the summary names the check and its result — a command, an id, a "
+    "URL, a quoted read-back line — not just 'done'.\n"
+    "- All parts of the clause must hold, including descendants and closeout obligations, "
+    "and each must be documented in the evidence.\n"
+    "- Do not require a later stage the card does not name: when the clause accepts "
+    "`Done in Dev` with its production record, production proof is not due.\n"
+    "- Do not require an earlier state the ticket has already passed: when the clause "
+    "asks for `Ready to pick`, a ticket already `Done in Dev` satisfies it.\n\n"
+    "BLOCKED — the card cannot be completed as its Done clause states, or the handoff "
+    "says the remaining step needs a human answer, an owner decision, or a credential "
+    "the worker does not have. A card is never DONE because its own question is "
+    "handed to the human; a handoff that asks the human to resolve the card is BLOCKED.\n\n"
+    "CONTINUE — the Done clause is not met and the worker can still take a concrete "
+    "step. This is the default when in doubt.\n\n"
+    "Never return DONE for a claim without evidence. Reply ONLY with a single JSON "
+    "object on one line:\n"
+    '{"verdict": "done", "reason": "<one sentence>"}\n'
+    '{"verdict": "blocked", "reason": "<one sentence>"}\n'
+    '{"verdict": "continue", "reason": "<one sentence>"}'
+)
+
+KANBAN_JUDGE_USER_PROMPT_TEMPLATE = (
+    "Card:\n{card}\n\n"
+    "The card's own Done clause (the only acceptance criterion):\n{done_clause}\n\n"
+    "Worker's handoff evidence:\n{response}\n\n"
+    "Current time: {current_time}\n\n"
+    "Has the card's own Done clause been satisfied — done, blocked or continue?"
 )
 
 # /goal draft: turn a plain objective into a reviewable contract (after Codex's "draft the goal").
@@ -886,8 +947,13 @@ def judge_goal(
     background_processes: Optional[list[dict[str, Any]]] = None,
     contract: Optional[GoalContract] = None,
     active_delegations: int = 0,
+    kanban_card: bool = False,
 ) -> tuple[str, str, bool, Optional[dict[str, Any]], bool]:
     """Ask the auxiliary model whether the goal is satisfied.
+
+    ``kanban_card`` judges a Kanban card by its own Done clause (the card prompt lives in
+    ``KANBAN_JUDGE_*``) instead of the generic /goal rubric; ``goal`` then carries the card's
+    title and body.
 
     Returns ``(verdict, reason, parse_failed, wait_directive, transport_failed)``; verdict is done /
     blocked / continue / wait / skipped. ``parse_failed`` means unusable output; transport errors
@@ -917,7 +983,17 @@ def judge_goal(
         + (JUDGE_DELEGATIONS_BLOCK_TEMPLATE.format(count=active_delegations) if active_delegations > 0 else ""),
         current_time=safe_strftime(datetime.now(tz=UTC).astimezone(), "%Y-%m-%d %H:%M:%S %Z"),
     )
-    if contract is not None and not contract.is_empty():
+    system_prompt = JUDGE_SYSTEM_PROMPT
+    if kanban_card:
+        prompt = KANBAN_JUDGE_USER_PROMPT_TEMPLATE.format(
+            card=common["goal"],
+            done_clause=_truncate(kanban_done_clause(goal), _JUDGE_DONE_CLAUSE_CHARS)
+            or "(the card names no explicit Done clause — judge the objective it states)",
+            response=common["response"],
+            current_time=common["current_time"],
+        )
+        system_prompt = KANBAN_JUDGE_SYSTEM_PROMPT
+    elif contract is not None and not contract.is_empty():
         contract_block = contract.render_block()
         if clean_subgoals:
             contract_block = f"{contract_block}\n{_render_extra_criteria(clean_subgoals)}"
@@ -929,7 +1005,7 @@ def judge_goal(
         prompt = JUDGE_USER_PROMPT_TEMPLATE.format(**common)
 
     try:
-        raw = _call_goal_judge_llm(call_llm, JUDGE_SYSTEM_PROMPT, prompt, timeout)
+        raw = _call_goal_judge_llm(call_llm, system_prompt, prompt, timeout)
     except AuxiliaryClientUnavailable as exc:
         # No client at all (e.g. a dead Nous refresh token): name the cause so the user is sent to
         # re-authenticate, not to context-length / model debugging (#42177). Still fails open.
@@ -1678,7 +1754,8 @@ def run_kanban_goal_loop(
         from agent.portal_tags import get_affinity_scope, reset_affinity_scope, set_affinity_scope
         affinity_token = None if get_affinity_scope() else set_affinity_scope(f"kanban:{task_id}")
         try:
-            verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(goal_text, last_response)
+            verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(
+                goal_text, last_response, kanban_card=True)
         finally:
             if affinity_token is not None:
                 reset_affinity_scope(affinity_token)
@@ -1752,6 +1829,8 @@ __all__ = [
     "JUDGE_USER_PROMPT_WITH_SUBGOALS_TEMPLATE",
     "KANBAN_GOAL_CONTINUATION_TEMPLATE",
     "KANBAN_GOAL_FINALIZE_TEMPLATE",
+    "KANBAN_JUDGE_SYSTEM_PROMPT",
+    "KANBAN_JUDGE_USER_PROMPT_TEMPLATE",
     "GoalContract",
     "GoalGate",
     "GoalManager",
@@ -1759,6 +1838,7 @@ __all__ = [
     "clear_goal",
     "draft_contract",
     "judge_goal",
+    "kanban_done_clause",
     "load_goal",
     "migrate_goal_to_session",
     "parse_contract",

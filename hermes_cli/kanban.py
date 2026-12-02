@@ -859,7 +859,7 @@ def _goal_mode_handoff_rejection(task: Optional[kb.Task], evidence: str):
         try:
             verdict, reason, _, _, transport_failed = judge_goal(
                 goal=f"{task.title}\n\n{task.body or ''}".strip(),
-                last_response=evidence.strip())
+                last_response=evidence.strip(), kanban_card=True)
         finally:
             if affinity_token is not None:
                 reset_affinity_scope(affinity_token)

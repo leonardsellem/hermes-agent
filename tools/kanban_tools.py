@@ -463,7 +463,11 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 
 # --- Goal-mode judge gate ---
 
-_GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
+# A goal_mode card may park on a genuine external blocker: a named dependency, a human
+# decision, or a hard capability wall (no access, missing credential, an action no agent can
+# do — e.g. an owner money envelope). `transient` and an unset kind stay refused: neither is a
+# blocker, and either would be an unguarded escape from the completion judge.
+_GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input", "capability"})
 
 
 def _goal_judge_available() -> bool:
@@ -512,7 +516,8 @@ def _goal_gate(tool_name: str, task, tid: str, evidence: str) -> None:
         affinity_token = None if get_affinity_scope() else set_affinity_scope(f"kanban:{tid}")
         try:
             verdict, reason, _, _, transport_failed = judge_goal(
-                goal=f"{task.title}\n\n{task.body or ''}".strip(), last_response=evidence.strip())
+                goal=f"{task.title}\n\n{task.body or ''}".strip(), last_response=evidence.strip(),
+                kanban_card=True)
         finally:
             if affinity_token is not None:
                 reset_affinity_scope(affinity_token)
@@ -844,8 +849,8 @@ def _handle_block(args: dict, **kw) -> str:
         # `blocked` status as terminal, identically to `done`, regardless of kind. Without this, a worker
         # that learns kanban_complete is gated can just call kanban_block(reason="anything") to escape the
         # loop instead. Restrict goal_mode tasks to the kinds that represent a genuine external blocker the
-        # worker cannot resolve itself; `capability` and `transient` (or an unset kind) route back through
-        # kanban_complete, which the judge now gates.
+        # worker cannot resolve itself; `transient` and an unset kind route back through kanban_complete,
+        # which the judge gates.
         task = kb.get_task(conn, tid)
         _check(not (task and task.goal_mode and kind not in _GOAL_MODE_BLOCK_ALLOWED_KINDS),
                f"goal_mode tasks can only block with kind in "

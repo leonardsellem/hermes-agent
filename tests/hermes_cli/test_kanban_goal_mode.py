@@ -199,6 +199,95 @@ def test_loop_stops_on_worker_failed_flag_default_reason(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Kanban handoff judge: the card's own Done clause is the only criterion
+# ---------------------------------------------------------------------------
+
+# A real card: the Done clause sits past the 2000-char window the generic judge
+# truncated its goal text at, which is why the live judge never saw it.
+CARD_BODY = (
+    "Implement UPX-9999 until it passes Jude. " + ("Scope and process text. " * 120) + "\n"
+    "Done when the ticket reads `Done in Dev` with its `linear-gate:v1` production record, "
+    "and any closeout obligations written in UPX-9999's own description are complete."
+)
+
+
+def test_kanban_done_clause_extracts_the_cards_own_clause():
+    clause = goals.kanban_done_clause(CARD_BODY)
+    assert clause.startswith("Done when the ticket reads `Done in Dev`")
+    assert "closeout obligations" in clause
+    assert goals.kanban_done_clause("no completion clause in this body") == ""
+
+
+def test_kanban_judge_prompt_carries_the_done_clause_past_the_generic_truncation(monkeypatch):
+    """The judge must receive the card's Done clause as its own authoritative block.
+
+    The live refusal (UPX-3143/UPX-3242 cards) came from ``judge_goal`` truncating the
+    card text at 2000 chars: every UPX Done clause starts past 2000, so the judge
+    graded the preamble and demanded production proof the card never asked for.
+    """
+    seen = {}
+
+    def _fake_call(call_llm, system_prompt, user_prompt, timeout):
+        seen["system"], seen["user"] = system_prompt, user_prompt
+        return '{"verdict": "done", "reason": "the named state is documented"}'
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", _fake_call)
+    assert CARD_BODY.index("Done when") > 2000
+
+    verdict, _reason, parse_failed, _wait, transport_failed = goals.judge_goal(
+        goal=f"UPX-9999 todo\n\n{CARD_BODY}",
+        last_response=(
+            "linear-ls read-back: UPX-9999 reads `Done in Dev`; `linear-gate:v1` record "
+            "PROD-9999 names the production proof as pending."),
+        kanban_card=True,
+    )
+    assert (verdict, parse_failed, transport_failed) == ("done", False, False)
+    assert "Done when the ticket reads `Done in Dev`" in seen["user"]
+    assert "only acceptance criterion" in seen["system"].lower()
+    assert "do not require a later stage" in seen["system"].lower()
+
+
+def test_kanban_judge_keeps_the_handoff_refusal(monkeypatch):
+    """A card that hands its own question to the human is refused, never DONE."""
+    seen = {}
+
+    def _fake_call(call_llm, system_prompt, user_prompt, timeout):
+        seen["system"] = system_prompt
+        return '{"verdict": "blocked", "reason": "the remaining step needs the owner"}'
+
+    monkeypatch.setattr(goals, "_call_goal_judge_llm", _fake_call)
+    verdict, _reason, _parse, _wait, transport_failed = goals.judge_goal(
+        goal="UPX-9999 todo\n\nDone when the ticket reads `Done in Dev`.",
+        last_response="Dev work is done; the owner must now approve the production promotion.",
+        kanban_card=True,
+    )
+    assert (verdict, transport_failed) == ("blocked", False)
+    assert "handed to the human" in seen["system"]
+
+
+def test_kanban_goal_loop_judges_the_card_done_clause(monkeypatch):
+    """The in-turn loop judge must read the card the same way the handoff gate does."""
+    calls = []
+
+    def _fake_judge(goal, response, **kw):
+        calls.append(kw)
+        return "done", "the named state is documented", False, None, False
+
+    monkeypatch.setattr(goals, "judge_goal", _fake_judge)
+    statuses = iter(["running", "done"])
+    res = goals.run_kanban_goal_loop(
+        task_id="t_card",
+        goal_text=f"UPX-9999 todo\n\n{CARD_BODY}",
+        run_turn=lambda prompt: "called kanban_complete",
+        task_status_fn=lambda: next(statuses),
+        block_fn=lambda r: pytest.fail("should not block"),
+        first_response="first turn",
+    )
+    assert res["outcome"] == "completed_by_worker"
+    assert calls and calls[0].get("kanban_card") is True
+
+
+# ---------------------------------------------------------------------------
 # CLI judge gate tests (hermes kanban complete bypass fix)
 # ---------------------------------------------------------------------------
 
