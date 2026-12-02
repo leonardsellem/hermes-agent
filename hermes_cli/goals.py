@@ -239,13 +239,26 @@ JUDGE_USER_PROMPT_WITH_CONTRACT_TEMPLATE = (
 )
 
 # ── Kanban card handoff judge ─────────────────────────────────────────
-# A card carries its own Done clause ("Done when ..."), often naming a terminal state of an
+# A Kanban card carries its own Done clause ("Done when ..."), often naming a terminal state of an
 # external system. The generic /goal rubric asks for "the final deliverable", which on a card
 # demands a later lifecycle stage (production proof where the card closes at `Done in Dev`) or
 # re-creates an earlier one the ticket already passed (`Ready to pick` on a `Done` ticket).
 # And the generic path truncated the goal text at 2000 chars — every UPX Done clause starts
 # past 2700 — so the clause it was supposed to judge never reached the model.
-_DONE_CLAUSE_RE = re.compile(r"\bDone\s+(?:when|means)\b|\bDone\s*[:=]", re.IGNORECASE)
+# Case-sensitive `Done` and whitespace after `:`/`=` keep `DONE:` prefixes and `capture done=`
+# tokens out; quoted, backticked and fenced occurrences are skipped below.
+_DONE_CLAUSE_RE = re.compile(r"\bDone\s+(?:when|means)\b|\bDone\s*[:=]\s+")
+
+
+def _is_clause_marker(text: str, start: int) -> bool:
+    """True when the match at ``start`` is a real clause marker, not a quoted or code example."""
+    if text.count("```", 0, start) % 2:            # inside a fenced block
+        return False
+    line_start = text.rfind("\n", 0, start) + 1
+    if text[line_start:start].count("`") % 2:      # inside an inline code span
+        return False
+    before = text[:start].rstrip()
+    return not before.endswith(('"', "'"))    # a quoted anti-pattern, not the clause
 
 
 def kanban_done_clause(body: str) -> str:
@@ -253,10 +266,13 @@ def kanban_done_clause(body: str) -> str:
 
     To the end on purpose: the clause runs through its descendants and closeout obligations,
     and every shorter terminator (`;`, a period inside backticks) also occurs inside it.
-    Empty string when the card names no clause.
+    Empty string when the card names no clause outside a quote or code sample.
     """
-    match = _DONE_CLAUSE_RE.search(body or "")
-    return body[match.start():].strip() if match else ""
+    text = body or ""
+    for match in _DONE_CLAUSE_RE.finditer(text):
+        if _is_clause_marker(text, match.start()):
+            return text[match.start():].strip()
+    return ""
 
 
 KANBAN_JUDGE_SYSTEM_PROMPT = (

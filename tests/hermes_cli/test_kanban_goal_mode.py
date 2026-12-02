@@ -218,6 +218,19 @@ def test_kanban_done_clause_extracts_the_cards_own_clause():
     assert goals.kanban_done_clause("no completion clause in this body") == ""
 
 
+def test_kanban_done_clause_ignores_quoted_and_code_markers():
+    """A quoted anti-pattern, a code span, a fence or a `done=` token is not the card's clause."""
+    body = (
+        'The anti-pattern "Done means X" must not count as a clause.\n'
+        "A run may log `Done when` in a code span.\n\n"
+        "```\nDone when a fenced example\n```\n\n"
+        "Done when the ticket reads `Done in Dev`.\n")
+    assert goals.kanban_done_clause(body).startswith("Done when the ticket reads")
+    assert goals.kanban_done_clause('capture done=true in the log') == ""
+    assert goals.kanban_done_clause("DONE: shipped") == ""
+    assert goals.kanban_done_clause('The card said "Done: not yet" in its preamble.') == ""
+
+
 def test_kanban_judge_prompt_carries_the_done_clause_past_the_generic_truncation(monkeypatch):
     """The judge must receive the card's Done clause as its own authoritative block.
 
