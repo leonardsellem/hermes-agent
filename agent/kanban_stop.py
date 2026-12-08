@@ -79,7 +79,7 @@ def _card_status(task_id: str) -> Optional[str]:
         uri = Path(pinned).absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=2.0)) as conn:
             row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    except Exception:
+    except (sqlite3.Error, OSError, ValueError, TypeError):
         return None
     return str(row[0]) if row else None
 

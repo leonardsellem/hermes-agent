@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- LS-4187: the crash-accounting change is a 2-line infrastructure branch in the existing _account_crashes chokepoint (+3 net lines incl. this waiver vs v1.0.0's 2730 lines); slim host-patch port forbids a package split here
 """Dispatcher: crash/stale/orphan detection, failure accounting and the respawn circuit breaker, memory-aware concurrency caps, the one-shot ``dispatch_once`` pass, worker spawning (``_default_spawn``), worker-log rotation and the long-lived ``run_daemon`` loop.
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
