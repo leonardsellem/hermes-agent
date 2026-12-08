@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from hermes_cli.kanban_db_connect import write_txn
-from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
+from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance, not_merging_disposition
 
 
 def _snapshot(conn, task_id):
@@ -31,8 +31,10 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
         contract = published_pr
     # The assignee profile's gh login owns the repo: acceptance must not run as
     # the ambient login of whichever process completes the card (#122689).
-    assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
-    return snapshot, collect_acceptance(contract, published_pr, assignee=assignee)
+    row = conn.execute("SELECT assignee, body FROM tasks WHERE id=?", (task_id,)).fetchone()
+    url = str(contract or "")
+    return snapshot, collect_acceptance(url, published_pr, assignee=row["assignee"],
+                                        disposition=not_merging_disposition(row["body"], url))
 
 
 def record_acceptance(conn, task_id, acceptance):

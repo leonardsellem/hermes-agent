@@ -24,7 +24,7 @@ def github(tmp_path, monkeypatch):
                     {"context": context, "app": {"databaseId": state.get("required_app", 1)}}
                     for context in state.get("required_contexts", ["required"])]}
                 value = {"data": {"repository": {"pullRequest": {
-                    "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
+                    "headRefOid": sha, "baseRefName": "main", "state": state.get("pr_state", "OPEN"),
                     "baseRef": {"branchProtectionRule": protection}}}}}
             elif "/rules/branches/" in self.path:
                 if state.get("rules_status"):
@@ -57,7 +57,9 @@ def github(tmp_path, monkeypatch):
                 value = [[{"id": 7, "context": "legacy", "state": state["legacy"],
                            "target_url": "https://ci.example/7"}]] if state.get("legacy") else [[]]
             elif "/pulls/" in self.path:
-                value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
+                value = {"head": {"sha": sha}, "base": {"ref": "main"},
+                         "state": state.get("pr_state", "OPEN").lower(),
+                         "merged": state.get("pr_merged", False)}
             else:
                 self.send_error(404)
                 return
@@ -484,3 +486,45 @@ def test_plan_limited_rules_fall_back_to_the_head_checks(github):
         ok, receipt = attempt("no-login-401")
         assert not ok and receipt["classification"] == "auth"
         assert "401" in receipt["detail"]
+
+
+@pytest.mark.platforms("linux")
+def test_owner_closed_unmerged_pr_completes_only_with_a_body_record(github):
+    """An owner-closed, unmerged PR never delivers: only the card's own record closes it."""
+    url = "https://github.com/acme/repo/pull/7"
+    record = f"PR-NOT-MERGING: {url}\nOwner source: Paraphe request 3c2014b1-a785-477d-9ec3-6aac1bb6365a"
+    with connect() as conn:
+        def attempt(title, body):
+            tid = kb.create_task(conn, title=title, body=body, completion_contract="acme/repo")
+            ok = kb.complete_task(conn, tid, result="done", metadata={"published_pr": url})
+            receipts = [json.loads(r[0]) for r in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))]
+            return ok, kb.get_task(conn, tid), receipts[-1]
+
+        github.update(pr_state="CLOSED")
+        ok, task, receipt = attempt("no record", "nothing to see")
+        assert not ok and task.status != "done"
+        assert receipt["classification"] == "infra"  # a closed PR is not an auth or network fault
+
+        for title, body in (
+            ("other url", "PR-NOT-MERGING: https://github.com/acme/repo/pull/8\nOwner source: tap"),
+            ("no owner source", f"PR-NOT-MERGING: {url}"),
+            ("fenced", f"```\n{record}\n```"),
+            ("code span", f"`PR-NOT-MERGING: {url}`\n`Owner source: tap`"),
+        ):
+            ok, task, _ = attempt(title, body)
+            assert not ok and task.status != "done", title
+
+        ok, task, receipt = attempt("recorded", f"PR {url} was adopted.\n\n{record}\n")
+        assert ok and task.status == "done"
+        assert receipt["classification"] == "not_merging" and receipt["ok"] is True
+
+        # A merged PR keeps its own acceptance path; the record never replaces it.
+        github.update(pr_state="MERGED", pr_merged=True, conclusion="failure")
+        ok, task, receipt = attempt("merged", record)
+        assert not ok and receipt["classification"] != "not_merging"
+
+        # Reopening the PR restores the ordinary exact-head requirement.
+        github.update(pr_state="OPEN", pr_merged=False, conclusion="success")
+        ok, task, receipt = attempt("reopened", record)
+        assert ok and receipt["classification"] == "success"

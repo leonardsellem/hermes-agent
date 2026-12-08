@@ -19,6 +19,41 @@ from urllib.parse import quote
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
 _PLAN_LIMIT_403 = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+_NOT_MERGING_LINE = re.compile(r"^PR-NOT-MERGING:\s*(\S+)\s*$")
+_OWNER_SOURCE_LINE = re.compile(r"^Owner source:\s*(.+?)\s*$")
+_OTHER_RECORD_LINE = ("PR-NOT-MERGING:", "PR-PENDING:", "PR-DELIVERED-OVERRIDE:", "PR-UNLINK:", "PR-LEDGER:")
+
+
+def not_merging_disposition(body: str | None, url: str) -> str:
+    """The ``Owner source:`` of a card body's ``PR-NOT-MERGING: <url>`` record, else "".
+
+    Same grammar the done-gate plugin reads, so both surfaces agree on one
+    disposition: the record line must start the line (a code span or fence grants
+    nothing) and its URL must be exactly this card's contract.
+    """
+    fenced = False
+    claimed = False
+    for raw in str(body or "").splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            claimed = False
+            continue
+        if fenced or not line:
+            continue
+        record = _NOT_MERGING_LINE.match(line)
+        if record:
+            claimed = record.group(1) == url
+            continue
+        if not claimed:
+            continue
+        if line.startswith(_OTHER_RECORD_LINE):
+            claimed = False
+            continue
+        owner = _OWNER_SOURCE_LINE.match(line)
+        if owner:
+            return owner.group(1)
+    return ""
 
 
 def validate_contract(value: str | None) -> str:
@@ -144,7 +179,7 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
-                       assignee: str | None = None) -> dict:
+                       assignee: str | None = None, disposition: str = "") -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
@@ -168,6 +203,15 @@ def collect_acceptance(contract: str, published_pr: str | None,
         pr = repository["pullRequest"]
         sha, branch = pr["headRefOid"], pr["baseRefName"]
         receipt["head_sha"] = sha
+        if pr["state"] == "CLOSED" and disposition:
+            # An owner-closed, unmerged PR can never deliver: the card body's own
+            # PR-NOT-MERGING record is the disposition (t_5676d607), and only a live
+            # closed-unmerged read honours it.
+            current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+            if str(current.get("state") or "").lower() == "closed" and not current.get("merged"):
+                receipt.update(ok=True, classification="not_merging",
+                               detail=f"PR closed unmerged; card records PR-NOT-MERGING — Owner source: {disposition}")
+                return receipt
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
