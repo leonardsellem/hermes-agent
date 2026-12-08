@@ -1,7 +1,8 @@
-"""ACP pickers must retain models usable beside a sibling entitlement bench (LS-3671)."""
+"""ACP pickers must retain models usable beside a sibling model cooldown (LS-3671)."""
 
 import json
 from pathlib import Path
+import time
 
 import pytest
 
@@ -37,14 +38,18 @@ def test_sibling_model_bench_does_not_remove_codex_picker(
             "id": "synthetic-fixture", "label": "fixture", "auth_type": "oauth",
             "source": "manual:device_code", "priority": 0,
             "access_token": "synthetic-not-a-real-token",
-            "model_cooldowns": {"gpt-5.5": 4102444800.0},
+            # Use an active rate-window cooldown (+1h): under v1.0.0 (#156377),
+            # far-future timestamps (>32d) are entitlement benches and no longer
+            # trip model-less pool.has_available(), whereas window cooldowns still
+            # require for_picker=True on ACP's catalog query.
+            "model_cooldowns": {"gpt-5.5": time.time() + 3600.0},
         }]},
     }))
     # Keep the actual inventory, auth fallback, pool and overlay gates. Only model
     # discovery's external registry/catalog boundary is replaced with offline data.
     monkeypatch.setattr(inventory, "build_models_payload", native_build_models_payload)
     monkeypatch.setattr(inventory, "load_picker_context", native_load_picker_context)
-    monkeypatch.setattr(models_dev, "fetch_models_dev", lambda: {})
+    monkeypatch.setattr(models_dev, "fetch_models_dev", dict)
     monkeypatch.setattr(providers, "HERMES_OVERLAYS", {
         "openai-codex": providers.HERMES_OVERLAYS["openai-codex"],
     })
