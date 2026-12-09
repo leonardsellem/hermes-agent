@@ -48,6 +48,9 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+# pm.environments._payload_manifest probes the sealed payload's manifest beside the checkout.
+_CHECKOUT_ROOT = Path(__file__).resolve().parent.parent
+_PAYLOAD_MANIFEST = _normcase(os.fspath(_CHECKOUT_ROOT.parent / "manifest.json"))
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -73,6 +76,17 @@ class HomeIOGuard:
         self.installed_apps = installed_apps
         self.checking = threading.local()
         self.directories: dict[int, Path] = {}
+
+    @staticmethod
+    def _is_non_state_path(absolute: str, roots: tuple[str, ...], *, metadata: bool, destructive: bool) -> bool:
+        """Install metadata or the root dir itself (not its contents): never Hermes state."""
+        if metadata and absolute in roots:
+            return True
+        return (
+            not destructive
+            and absolute == _PAYLOAD_MANIFEST
+            and _normcase(os.path.realpath(absolute)) == absolute
+        )
 
     def check(self, value, *, dir_fd=None, metadata=False, destructive=False):
         if value is None or isinstance(value, int) or getattr(self.checking, "active", False):
@@ -100,9 +114,9 @@ class HomeIOGuard:
                 return
             resolved = self._refuse_installed_app_change(value, absolute) if destructive else None
             roots = tuple(_normcase(os.fspath(r)) for r in self.roots())
-            # Resolving the root itself (get_default_hermes_root's relative_to
-            # probe) reads no state; only its contents are guarded.
-            if metadata and absolute in roots:
+            # Install metadata (exact non-symlink manifest read) or resolving the root itself
+            # (get_default_hermes_root's relative_to probe) reads no state; only its contents are guarded.
+            if self._is_non_state_path(absolute, roots, metadata=metadata, destructive=destructive):
                 return
             # ``shutil.which`` stats/accesses ``<PATH entry>/<name>``, and command resolution
             # realpath()s the entry itself (is it a Hermes-managed bin dir?), which lstats each of

@@ -18,6 +18,42 @@ from urllib.parse import quote
 
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _PR = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]*)")
+_PLAN_LIMIT_403 = "Upgrade to GitHub Pro or make this repository public to enable this feature."
+_NOT_MERGING_LINE = re.compile(r"^PR-NOT-MERGING:\s*(\S+)\s*$")
+_OWNER_SOURCE_LINE = re.compile(r"^Owner source:\s*(.+?)\s*$")
+_OTHER_RECORD_LINE = ("PR-NOT-MERGING:", "PR-PENDING:", "PR-DELIVERED-OVERRIDE:", "PR-UNLINK:", "PR-LEDGER:")
+
+
+def not_merging_disposition(body: str | None, url: str) -> str:
+    """The ``Owner source:`` of a card body's ``PR-NOT-MERGING: <url>`` record, else "".
+
+    Same grammar the done-gate plugin reads, so both surfaces agree on one
+    disposition: the record line must start the line (a code span or fence grants
+    nothing) and its URL must be exactly this card's contract.
+    """
+    fenced = False
+    claimed = False
+    for raw in str(body or "").splitlines():
+        line = raw.strip()
+        if line.startswith(("```", "~~~")):
+            fenced = not fenced
+            claimed = False
+            continue
+        if fenced or not line:
+            continue
+        record = _NOT_MERGING_LINE.match(line)
+        if record:
+            claimed = record.group(1) == url
+            continue
+        if not claimed:
+            continue
+        if line.startswith(_OTHER_RECORD_LINE):
+            claimed = False
+            continue
+        owner = _OWNER_SOURCE_LINE.match(line)
+        if owner:
+            return owner.group(1)
+    return ""
 
 
 def validate_contract(value: str | None) -> str:
@@ -29,7 +65,7 @@ def validate_contract(value: str | None) -> str:
 
 
 def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
-         profile_home: str | None = None):
+         profile_home: str | None = None, allow_plan_403: bool = False):
     command = ["gh", "api", endpoint, "--hostname", "github.com"]
     if query is not None:
         command += ["-f", "query=" + query]
@@ -45,6 +81,8 @@ def _api(endpoint: str, *, query: str | None = None, paginate: bool = False,
         # code + endpoint, never gh's stderr (credentials/host details).
         denied = re.search(r"HTTP (40[134])", exc.stderr or "")
         if denied:
+            if allow_plan_403 and denied[1] == "403" and _PLAN_LIMIT_403 in (exc.stdout or "") + (exc.stderr or ""):
+                raise _GateRulesUnreadable(f"HTTP 403 plan limit on {endpoint.split('?')[0]}") from None
             raise _GateAuthError(f"HTTP {denied[1]} on {endpoint.split('?')[0]}") from None
         if exc.returncode == 4:  # gh's authentication-required exit: this profile has no login
             raise _GateAuthError(f"gh has no login for {endpoint.split('?')[0]}") from None
@@ -80,6 +118,11 @@ _GH_GITHUB_LOGIN_KEYS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR")
 # (a proxy in .env is documented; a routed child loses the launcher's .env copy).
 _GH_TRANSPORT_KEYS = ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy",
                       "http_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
+
+
+class _GateRulesUnreadable(RuntimeError):
+    """The branch-rules API answered 403 for a plan limit (a private repository
+    without GitHub Pro): the rules are unreadable, not the login refused."""
 
 
 def _gh_env(profile_home: str | None) -> dict[str, str] | None:
@@ -136,7 +179,7 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
-                       assignee: str | None = None) -> dict:
+                       assignee: str | None = None, disposition: str = "") -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
@@ -160,12 +203,28 @@ def collect_acceptance(contract: str, published_pr: str | None,
         pr = repository["pullRequest"]
         sha, branch = pr["headRefOid"], pr["baseRefName"]
         receipt["head_sha"] = sha
+        if pr["state"] == "CLOSED" and disposition:
+            # An owner-closed, unmerged PR can never deliver: the card body's own
+            # PR-NOT-MERGING record is the disposition (t_5676d607), and only a live
+            # closed-unmerged read honours it.
+            current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
+            if str(current.get("state") or "").lower() == "closed" and not current.get("merged"):
+                receipt.update(ok=True, classification="not_merging",
+                               detail=f"PR closed unmerged; card records PR-NOT-MERGING — Owner source: {disposition}")
+                return receipt
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or pr["state"] not in {"OPEN", "MERGED"}:
             raise ValueError("PR is closed or current head is unavailable")
         protection = (pr.get("baseRef") or {}).get("branchProtectionRule") or {}
         required = {(r["context"], (r.get("app") or {}).get("databaseId")) for r in protection.get("requiredStatusChecks", [])}
-        rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
-                     paginate=True, profile_home=profile_home)
+        rules_unreadable = False
+        try:
+            rules = _api(f"repos/{repo}/rules/branches/{quote(branch, safe='')}?per_page=100",
+                         paginate=True, profile_home=profile_home, allow_plan_403=True)
+        except _GateRulesUnreadable:
+            # A plan-limited private repo cannot expose its rules: absence of a
+            # required-check rule proves nothing, so the head's own checks decide.
+            rules, rules_unreadable = [], True
+            receipt["rules"] = "unreadable: HTTP 403 plan limit for private repositories"
         for page in rules:
             for rule in page:
                 if rule["type"] == "required_status_checks":
@@ -173,8 +232,10 @@ def collect_acceptance(contract: str, published_pr: str | None,
                                     for r in rule["parameters"]["required_status_checks"])
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
-            receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
-            return receipt
+            if protection or not rules_unreadable:
+                receipt["detail"] = "No repository-required checks are configured; explicitly use a local-only contract for non-CI tasks."
+                return receipt
+            receipt["fallback"] = "rules unreadable; every check on the exact head must be success/neutral/skipped"
         pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
                      paginate=True, profile_home=profile_home)
         runs = [run for page in pages for run in page["check_runs"]]
@@ -182,36 +243,13 @@ def collect_acceptance(contract: str, published_pr: str | None,
             raise ValueError("Incomplete check-run pagination")
         statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                        paginate=True, profile_home=profile_home) for s in page]
-        outcomes = []
-        for context, app_id in sorted(required, key=str):
-            matching = [r for r in runs if r["name"] == context and
-                        (app_id in (None, -1) or r["app"]["id"] == app_id)]
-            # Status APIs expose an actor, not the originating integration ID.
-            observed = [s for s in statuses if s["context"] == context]
-            latest = max(observed, key=lambda s: s["id"]) if observed else None
-            selected = matching + ([latest] if latest and app_id in (None, -1) else [])
-            if not selected:
-                if latest and app_id is not None and app_id != -1:
-                    outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
-                else:
-                    outcomes.append("missing")
-                    receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
-            for check in selected:
-                is_run = "conclusion" in check
-                outcome = check.get("conclusion") if is_run else check["state"]
-                classification = _classify(check, sha, outcome, is_run)
-                outcomes.append(classification)
-                receipt["checks"].append({"name": context, "id": check["id"],
-                    "url": check.get("html_url") or check.get("target_url"),
-                    "head_sha": check.get("head_sha", check.get("sha")),
-                    "classification": classification, "conclusion": outcome})
+        outcomes = _check_outcomes(receipt, runs, statuses, required, sha)
         # Re-read after all pages: old-head successes are never transferable.
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
             receipt.update(classification="stale", detail="PR head/base changed while collecting evidence; retry.")
             return receipt
-        receipt["classification"] = next((x for x in outcomes if x != "success"), "missing" if not outcomes else "success")
-        receipt["ok"] = receipt["classification"] == "success"
+        _verdict(receipt, outcomes, required)
         return receipt
     except _GateAuthError as exc:
         login = f"assignee profile {assignee!r}'s gh login" if assignee else "the ambient gh login"
@@ -245,6 +283,75 @@ def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: i
     return classification
 
 
+def _check_outcomes(receipt: dict, runs: list[dict], statuses: list[dict],
+                    required: set, sha: str) -> list[str]:
+    """Classify each required context (or every head check when rules are unreadable)."""
+    outcomes = []
+    if required:
+        for context, app_id in sorted(required, key=str):
+            matching = [r for r in runs if r["name"] == context and
+                        (app_id in (None, -1) or r["app"]["id"] == app_id)]
+            # Status APIs expose an actor, not the originating integration ID.
+            observed = [s for s in statuses if s["context"] == context]
+            latest = max(observed, key=lambda s: s["id"]) if observed else None
+            selected = matching + ([latest] if latest and app_id in (None, -1) else [])
+            if not selected:
+                if latest and app_id is not None and app_id != -1:
+                    outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
+                else:
+                    outcomes.append("missing")
+                    receipt["checks"].append({"name": context, "classification": "missing", "head_sha": sha})
+            for check in selected:
+                is_run = "conclusion" in check
+                outcome = check.get("conclusion") if is_run else check["state"]
+                classification = _classify(check, sha, outcome, is_run)
+                outcomes.append(classification)
+                receipt["checks"].append({"name": context, "id": check["id"],
+                    "url": check.get("html_url") or check.get("target_url"),
+                    "head_sha": check.get("head_sha", check.get("sha")),
+                    "classification": classification, "conclusion": outcome})
+    else:
+        # Fallback: latest legacy status per context (older rebuilds never decide)
+        # plus every check run on the exact head.
+        latest = {}
+        for status in statuses:
+            if status["context"] not in latest or status["id"] > latest[status["context"]]["id"]:
+                latest[status["context"]] = status
+        for check in runs + list(latest.values()):
+            is_run = "conclusion" in check
+            outcome = check.get("conclusion") if is_run else check["state"]
+            classification = _classify(check, sha, outcome, is_run)
+            outcomes.append(classification)
+            receipt["checks"].append({"name": check.get("name") or check["context"], "id": check["id"],
+                "url": check.get("html_url") or check.get("target_url"),
+                "head_sha": check.get("head_sha", check.get("sha")),
+                "classification": classification, "conclusion": outcome})
+    return outcomes
+
+
+def _verdict(receipt: dict, outcomes: list[str], required: set) -> None:
+    """Set the verdict, and keep a required context its own workflow skipped visible.
+
+    A path/event filter may legitimately skip a required context; that is a recorded
+    outcome, not an outage. Any other non-success still blocks. A required check
+    skipped because a ``needs:`` predecessor failed is accepted the same way,
+    mirroring GitHub's own branch-protection pass set (documented residual risk).
+    """
+    blocking = [x for x in outcomes if x not in {"success", "skipped", "neutral"}]
+    receipt["classification"] = (blocking or ["success"])[0] if outcomes else "missing"
+    skipped = ([{"name": c["name"], "conclusion": c["conclusion"]}
+                for c in receipt["checks"] if c["classification"] in {"skipped", "neutral"}]
+               if required else [])
+    # A blocking sibling owns the detail line: a skip must never be the reason an
+    # operator is shown for a receipt that failed.
+    if skipped and not blocking:
+        receipt["skipped_required"] = skipped
+        receipt["detail"] = ("Required context(s) skipped by their workflow: "
+                             + ", ".join(f"{s['name']} ({s['conclusion']})" for s in skipped)
+                             + "; not an infrastructure failure.")
+    receipt["ok"] = bool(outcomes) and not blocking
+
+
 def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     if check.get("head_sha", check.get("sha")) != sha:
         return "stale"
@@ -252,4 +359,5 @@ def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
         return "pending"
     if outcome is None:
         return "infra"
-    return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")
+    return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending",
+            "skipped": "skipped", "neutral": "neutral"}.get(outcome, "infra")

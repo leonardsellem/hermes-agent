@@ -20,11 +20,19 @@ def github(tmp_path, monkeypatch):
             state["requests"].append(self.path)
             sha = state["head"]
             if self.path == "/graphql":
+                protection = None if state.get("no_protection") else {"requiredStatusChecks": [
+                    {"context": context, "app": {"databaseId": state.get("required_app", 1)}}
+                    for context in state.get("required_contexts", ["required"])]}
                 value = {"data": {"repository": {"pullRequest": {
-                    "headRefOid": sha, "baseRefName": "main", "state": "OPEN",
-                    "baseRef": {"branchProtectionRule": {"requiredStatusChecks": [
-                        {"context": "required", "app": {"databaseId": 1}}]}}}}}}
+                    "headRefOid": sha, "baseRefName": "main", "state": state.get("pr_state", "OPEN"),
+                    "baseRef": {"branchProtectionRule": protection}}}}}
             elif "/rules/branches/" in self.path:
+                if state.get("rules_status"):
+                    code, message = state["rules_status"]
+                    self.send_response(code)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"message": message}).encode())
+                    return
                 value = [[]]
             elif "/check-runs" in self.path:
                 run = {"id": 42, "name": "required", "head_sha": sha,
@@ -32,18 +40,26 @@ def github(tmp_path, monkeypatch):
                        "html_url": "https://github.com/acme/repo/actions/runs/42"}
                 if state.get("stale"):
                     run["head_sha"] = "b" * 40
-                runs = [] if state.get("missing") else [run]
-                value = [{"total_count": 100 + len(runs), "check_runs": [
-                    {**run, "id": 1000 + i, "name": "optional", "conclusion": "skipped"}
-                    for i in range(100)]}, {"total_count": 100 + len(runs), "check_runs": runs}]
+                runs = [] if state.get("missing") else [
+                    {**run, "id": 42 + i, "name": context,
+                     "conclusion": state.get("conclusions", {}).get(context, state["conclusion"])}
+                    for i, context in enumerate(state.get("required_contexts", ["required"]))]
+                value = ([{"total_count": 0, "check_runs": []}] if state.get("empty") else
+                         [{"total_count": 100 + len(runs), "check_runs": [
+                             {**run, "id": 1000 + i, "name": "optional", "conclusion": "skipped"}
+                             for i in range(100)]},
+                          {"total_count": 100 + len(runs), "check_runs": runs}])
                 if state.get("race"):
                     state["race"]()
                 if state.get("head_change"):
                     state["head"] = "b" * 40
             elif "/statuses" in self.path:
-                value = [[]]
+                value = [[{"id": 7, "context": "legacy", "state": state["legacy"],
+                           "target_url": "https://ci.example/7"}]] if state.get("legacy") else [[]]
             elif "/pulls/" in self.path:
-                value = {"head": {"sha": sha}, "base": {"ref": "main"}, "state": "open"}
+                value = {"head": {"sha": sha}, "base": {"ref": "main"},
+                         "state": state.get("pr_state", "OPEN").lower(),
+                         "merged": state.get("pr_merged", False)}
             else:
                 self.send_error(404)
                 return
@@ -60,9 +76,15 @@ def github(tmp_path, monkeypatch):
     shim = tmp_path / "bin"
     shim.mkdir()
     gh = shim / "gh"
-    gh.write_text(f"#!{sys.executable}\nimport sys,urllib.request\n"
+    gh.write_text(f"#!{sys.executable}\nimport json,sys,urllib.error,urllib.request\n"
                   f"u='http://127.0.0.1:{server.server_port}/'+sys.argv[2]\n"
-                  "print(urllib.request.urlopen(u).read().decode())\n")
+                  "try:\n    print(urllib.request.urlopen(u).read().decode())\n"
+                  "except urllib.error.HTTPError as e:\n"
+                  "    body=e.read().decode()\n    print(body)\n"
+                  "    try:\n        msg=json.loads(body).get('message','')\n"
+                  "    except Exception:\n        msg=''\n"
+                  "    sys.stderr.write('gh: '+msg+' (HTTP '+str(e.code)+')\\n')\n"
+                  "    sys.exit(1)\n")
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", str(shim) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
@@ -82,12 +104,19 @@ def test_pr_completion_requires_current_required_evidence(github):
             github.update(conclusion=conclusion, head="a" * 40)
             tid = kb.create_task(conn, title="Publish", completion_contract="acme/repo")
             ok = kb.complete_task(conn, tid, result="done", metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
-            assert ok is (conclusion == "success")
+            accepted = conclusion in {"success", "skipped", "neutral"}
+            assert ok is accepted
             task = kb.get_task(conn, tid)
             assert (task.status == "done") is ok
             receipts = [json.loads(r[0]) for r in conn.execute(
                 "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))]
             assert receipts and receipts[-1]["head_sha"] == "a" * 40
+            if accepted and conclusion != "success":
+                # A by-design skip is accepted but never erased from the receipt.
+                assert receipts[-1]["skipped_required"] == [{"name": "required", "conclusion": conclusion}]
+                assert "skipped by their workflow" in receipts[-1]["detail"]
+            else:
+                assert "skipped_required" not in receipts[-1]
             if not ok:
                 assert task.status in {"running", "ready", "blocked", "review"}
                 assert "retry" in receipts[-1]["recovery"]
@@ -99,6 +128,60 @@ def test_pr_completion_requires_current_required_evidence(github):
             assert not kb.complete_task(conn, tid, result="done", metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
             assert kb.get_task(conn, tid).status != "done"
             github.pop(fault)
+        # A required context skipped by its own workflow does not hide the other contexts.
+        github.update(conclusion="success", head="a" * 40,
+                      required_contexts=["green", "skipped-one"],
+                      conclusions={"green": "success", "skipped-one": "skipped"})
+        tid = kb.create_task(conn, title="skipped beside green", completion_contract="acme/repo")
+        assert kb.complete_task(conn, tid, result="done", metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        receipt = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))][-1]
+        assert receipt["skipped_required"] == [{"name": "skipped-one", "conclusion": "skipped"}]
+        assert {c["name"] for c in receipt["checks"] if c["classification"] == "success"} == {"green"}
+        # A skip beside a blocking sibling never softens the verdict, and the operator
+        # message names the blocking class instead of the skip.
+        for blocking in ("failure", "pending"):
+            github.update(conclusion="success", head="a" * 40, stale=False,
+                          required_contexts=["skipped-one", "blocking-one"],
+                          conclusions={"skipped-one": "skipped", "blocking-one": blocking})
+            tid = kb.create_task(conn, title=f"skipped beside {blocking}", completion_contract="acme/repo")
+            assert not kb.complete_task(conn, tid, result="done",
+                                        metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+            receipt = [json.loads(r[0]) for r in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))][-1]
+            assert receipt["classification"] == blocking
+            assert "skipped_required" not in receipt and "detail" not in receipt
+            assert {c["name"]: c["classification"] for c in receipt["checks"]} == {
+                "skipped-one": "skipped", "blocking-one": blocking}
+            task = kb.get_task(conn, tid)
+            assert task and "skipped by their workflow" not in (task.last_failure_error or "")
+        # A neutral required context is an accepted non-blocking outcome beside a success.
+        github.update(conclusion="success", head="a" * 40, stale=False,
+                      required_contexts=["green", "neutral-one"],
+                      conclusions={"green": "success", "neutral-one": "neutral"})
+        tid = kb.create_task(conn, title="neutral beside green", completion_contract="acme/repo")
+        assert kb.complete_task(conn, tid, result="done",
+                                metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        receipt = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))][-1]
+        assert receipt["classification"] == "success"
+        assert receipt["skipped_required"] == [{"name": "neutral-one", "conclusion": "neutral"}]
+        assert "neutral-one (neutral)" in receipt["detail"]
+        # A skipped run on another sha is stale, never a skip to accept.
+        github.update(conclusion="skipped", head="a" * 40, stale=True,
+                      required_contexts=["required"], conclusions={})
+        tid = kb.create_task(conn, title="stale-skip", completion_contract="acme/repo")
+        assert not kb.complete_task(conn, tid, result="done", metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        receipt = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))][-1]
+        assert receipt["classification"] == "stale" and "skipped_required" not in receipt
+        # A run from another app cannot satisfy an app-pinned required context.
+        github.update(conclusion="success", head="a" * 40, stale=False, required_app=2)
+        tid = kb.create_task(conn, title="wrong-app", completion_contract="acme/repo")
+        assert not kb.complete_task(conn, tid, result="done", metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+        receipt = [json.loads(r[0]) for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))][-1]
+        assert receipt["classification"] == "missing" and receipt["checks"][0]["classification"] == "missing"
         # Omission and a sibling repository cannot downgrade the stored declaration.
         tid = kb.create_task(conn, title="publish", completion_contract="acme/repo")
         assert not kb.complete_task(conn, tid, summary="local green")
@@ -347,3 +430,101 @@ def test_assigned_card_with_unresolvable_profile_is_auth_not_ambient(tmp_path, m
             "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,)).fetchone()[0])
     assert receipt["classification"] == "auth"
     assert "'ghost'" in receipt["detail"] and "cannot be resolved" in receipt["detail"]
+
+
+@pytest.mark.platforms("linux")
+def test_plan_limited_rules_fall_back_to_the_head_checks(github):
+    """A free-plan private repo answers the rules API with a 403 plan message: read
+    no rules, then accept only when every check on the exact head is green."""
+    with connect() as conn:
+        def latest(tid):
+            row = conn.execute("SELECT payload FROM task_events WHERE task_id=? "
+                               "AND kind='pr_acceptance' ORDER BY id DESC", (tid,)).fetchone()
+            assert row, "acceptance receipt missing"
+            return json.loads(row[0])
+
+        def attempt(title):
+            tid = kb.create_task(conn, title=title, completion_contract="acme/repo")
+            ok = kb.complete_task(conn, tid, result="done",
+                                  metadata={"published_pr": "https://github.com/acme/repo/pull/7"})
+            return ok, latest(tid)
+
+        plan_403 = (403, "Upgrade to GitHub Pro or make this repository public to enable this feature.")
+        github.update(no_protection=True, rules_status=plan_403, conclusion="success", legacy="success")
+        ok, receipt = attempt("plan-limited")
+        assert ok and receipt["classification"] == "success"
+        assert "403" in receipt["rules"] and receipt["fallback"] and receipt["required"] == []
+
+        # On the fallback path every head check decides: a skipped check is its own
+        # per-check outcome, not an infrastructure failure.
+        github.update(conclusion="skipped")
+        ok, receipt = attempt("plan-limited-skip")
+        assert ok
+        assert [c["classification"] for c in receipt["checks"] if c["name"] == "required"] == ["skipped"]
+
+        for outcome in ("failure", "pending"):
+            github.update(conclusion=outcome)
+            ok, receipt = attempt(outcome)
+            assert not ok and receipt["classification"] == outcome
+
+        github.update(conclusion="success", legacy="failure")
+        ok, receipt = attempt("legacy-failure")
+        assert not ok and receipt["classification"] == "failure"
+
+        github.pop("legacy")
+        github.update(empty=True)
+        ok, receipt = attempt("no-checks")
+        assert not ok and receipt["classification"] == "missing"
+
+        github.pop("empty")
+        github.update(rules_status=(403, "Resource not accessible by integration"))
+        ok, receipt = attempt("other-403")
+        assert not ok and receipt["classification"] == "auth"
+        assert "403" in receipt["detail"]
+
+        github.update(rules_status=(401, "Requires authentication"))
+        ok, receipt = attempt("no-login-401")
+        assert not ok and receipt["classification"] == "auth"
+        assert "401" in receipt["detail"]
+
+
+@pytest.mark.platforms("linux")
+def test_owner_closed_unmerged_pr_completes_only_with_a_body_record(github):
+    """An owner-closed, unmerged PR never delivers: only the card's own record closes it."""
+    url = "https://github.com/acme/repo/pull/7"
+    record = f"PR-NOT-MERGING: {url}\nOwner source: Paraphe request 3c2014b1-a785-477d-9ec3-6aac1bb6365a"
+    with connect() as conn:
+        def attempt(title, body):
+            tid = kb.create_task(conn, title=title, body=body, completion_contract="acme/repo")
+            ok = kb.complete_task(conn, tid, result="done", metadata={"published_pr": url})
+            receipts = [json.loads(r[0]) for r in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id=? AND kind='pr_acceptance'", (tid,))]
+            return ok, kb.get_task(conn, tid), receipts[-1]
+
+        github.update(pr_state="CLOSED")
+        ok, task, receipt = attempt("no record", "nothing to see")
+        assert not ok and task.status != "done"
+        assert receipt["classification"] == "infra"  # a closed PR is not an auth or network fault
+
+        for title, body in (
+            ("other url", "PR-NOT-MERGING: https://github.com/acme/repo/pull/8\nOwner source: tap"),
+            ("no owner source", f"PR-NOT-MERGING: {url}"),
+            ("fenced", f"```\n{record}\n```"),
+            ("code span", f"`PR-NOT-MERGING: {url}`\n`Owner source: tap`"),
+        ):
+            ok, task, _ = attempt(title, body)
+            assert not ok and task.status != "done", title
+
+        ok, task, receipt = attempt("recorded", f"PR {url} was adopted.\n\n{record}\n")
+        assert ok and task.status == "done"
+        assert receipt["classification"] == "not_merging" and receipt["ok"] is True
+
+        # A merged PR keeps its own acceptance path; the record never replaces it.
+        github.update(pr_state="MERGED", pr_merged=True, conclusion="failure")
+        ok, task, receipt = attempt("merged", record)
+        assert not ok and receipt["classification"] != "not_merging"
+
+        # Reopening the PR restores the ordinary exact-head requirement.
+        github.update(pr_state="OPEN", pr_merged=False, conclusion="success")
+        ok, task, receipt = attempt("reopened", record)
+        assert ok and receipt["classification"] == "success"

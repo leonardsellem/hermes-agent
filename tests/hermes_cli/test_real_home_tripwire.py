@@ -12,6 +12,9 @@ import textwrap
 
 import pytest
 
+from tests import home_io_guard
+from tests.home_io_guard import HomeIOGuard, _normcase
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -214,6 +217,39 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
     guard.check(PROJECT_ROOT / ".venv" / "bin" / "python", metadata=True)
     with pytest.raises(AssertionError, match="REAL hermes home"):
         guard.check(PROJECT_ROOT.parent / "config.yaml")
+
+
+def test_payload_manifest_beside_the_checkout_is_install_metadata():
+    """pm.environments._payload_manifest probes <checkout>/../manifest.json: the sealed
+    payload's manifest is install metadata, so the read and metadata probe are allowed;
+    writes and sibling state are still refused."""
+    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
+    guard.check(PROJECT_ROOT.parent / "manifest.json")
+    guard.check(PROJECT_ROOT.parent / "manifest.json", metadata=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "manifest.json", destructive=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "config.yaml")
+
+
+def test_payload_manifest_symlink_to_state_is_refused(tmp_path, monkeypatch):
+    """The allowance is path-exact and symlink-safe: a regular manifest is allowed (positive
+    control), while a symlink at the same path is refused like any other state read."""
+    home = tmp_path / "home"
+    home.mkdir()
+    manifest = home / "manifest.json"
+    manifest.write_text("{}", encoding="utf-8")
+    # The allowance compares a normalized string, not a Path; patch it in that form.
+    monkeypatch.setattr(home_io_guard, "_PAYLOAD_MANIFEST", _normcase(os.fspath(manifest)))
+    guard = HomeIOGuard(lambda: [home])
+    guard.check(manifest)
+    try:  # Windows without Developer Mode cannot create symlinks
+        manifest.unlink()
+        manifest.symlink_to(home / "auth.json")
+    except OSError:
+        return
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(manifest)
 
 
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])

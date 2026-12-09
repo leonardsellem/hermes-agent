@@ -19,7 +19,7 @@ def status_api(monkeypatch):
     head = "a" * 40
     state = {"head": head, "status_state": "success", "runs": []}
 
-    def api(endpoint, *, query=None, paginate=False, profile_home=None):
+    def api(endpoint, *, query=None, paginate=False, profile_home=None, allow_plan_403=False):
         if endpoint == "graphql":
             return {"data": {"repository": {"pullRequest": {
                 "headRefOid": head, "baseRefName": "main", "state": "MERGED",

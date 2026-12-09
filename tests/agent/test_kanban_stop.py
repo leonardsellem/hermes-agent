@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from agent.kanban_stop import (
@@ -13,9 +15,20 @@ from agent.kanban_stop import (
 
 @pytest.fixture
 def clear_kanban_env(monkeypatch):
-    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_STOP_NUDGE"):
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_STOP_NUDGE", "HERMES_KANBAN_DB"):
         monkeypatch.delenv(var, raising=False)
     return monkeypatch
+
+
+def seed_board(tmp_path, status: str) -> str:
+    """A board holding one card in *status* — ``done`` is what the void plugin's close leaves."""
+    db = tmp_path / "kanban.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE tasks (id TEXT PRIMARY KEY, status TEXT NOT NULL)")
+    conn.execute("INSERT INTO tasks (id, status) VALUES ('t_void', ?)", (status,))
+    conn.commit()
+    conn.close()
+    return str(db)
 
 
 def test_env_can_disable(clear_kanban_env):
@@ -135,6 +148,35 @@ def test_no_nudge_after_handoff_tool(clear_kanban_env, tool_name, who):
     ]
     assert session_called_kanban_terminal(messages) is True, who
     assert build_kanban_stop_nudge(messages=messages) is None
+
+
+@pytest.mark.parametrize("status", ["done", "ready", "review", "blocked", "scheduled"])
+def test_no_nudge_once_the_card_has_left_running(clear_kanban_env, tmp_path, status):
+    """A plugin (``kanban_void_goal``) closes a goal card without a terminal tool call.
+
+    The board is the authority on whether this worker still owes a handoff; after the
+    close the only three accepted verbs are refused, so the nudge must not fire.
+    """
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_void")
+    clear_kanban_env.setenv("HERMES_KANBAN_DB", seed_board(tmp_path, status))
+    assert session_called_kanban_terminal([]) is False
+    assert build_kanban_stop_nudge(messages=[]) is None
+
+
+def test_nudge_names_the_real_status_while_the_card_runs(clear_kanban_env, tmp_path):
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_void")
+    clear_kanban_env.setenv("HERMES_KANBAN_DB", seed_board(tmp_path, "running"))
+    nudge = build_kanban_stop_nudge(messages=[])
+    assert nudge is not None and "still `running`" in nudge
+
+
+def test_nudge_never_invents_a_status_without_a_board_read(clear_kanban_env, tmp_path):
+    """Unreadable board keeps the guard on, but the text must not claim ``running``."""
+    clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_void")
+    clear_kanban_env.setenv("HERMES_KANBAN_DB", str(tmp_path / "missing" / "kanban.db"))
+    nudge = build_kanban_stop_nudge(messages=[])
+    assert nudge is not None
+    assert "still open" in nudge and "still `running`" not in nudge
 
 
 def test_nudge_still_fires_for_non_terminal_kanban_tool(clear_kanban_env):
