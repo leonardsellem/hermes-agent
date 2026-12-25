@@ -37,6 +37,9 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+# Upstream defines this in agent.turn_facade_lease; the v1.0.0 pin predates that module's constant.
+STOPPED_BEFORE_START = "Stopped before this turn started. Your message was not processed."
+
 # Consecutive turns a session's persisted transcript may lag its live cached history before
 # _load_turn_history escalates the lag line from WARNING to ERROR (#114266: 11 days of WARNING).
 _TRANSCRIPT_LAG_ESCALATION_TURNS = 3
@@ -153,7 +156,7 @@ class _ExecApprovalDeclined(RuntimeError):
 
 
 from gateway.run_turn_progress import GatewayTurnProgressMixin
-from gateway.session_execution import GatewaySessionAgentMixin
+from gateway.session_execution import GatewaySessionAgentMixin, wait_for_mcp_servers
 
 
 def _settle_api_runtime_lock(agent, result, captured):
@@ -1404,7 +1407,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 from gateway.session_terminal_cwd import persist_turn_cwd, restore_turn_cwd
                 cwd_owner = restore_turn_cwd(self._runner, self._ctx.session_key, policy)
                 try:
-                    result = self._run_sync_scoped()
+                    result = self._run_sync_scoped() if wait_for_mcp_servers(self) else {
+                        "final_response": STOPPED_BEFORE_START, "messages": [], "api_calls": 0, "tools": [],
+                        "completed": False, "interrupted": True, "agent_persisted": False}
                 finally:
                     persist_turn_cwd(self._runner, self._ctx.session_key, cwd_owner)
             from gateway.session_results import execution_result

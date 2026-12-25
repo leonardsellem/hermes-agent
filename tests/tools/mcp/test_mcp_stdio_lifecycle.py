@@ -706,7 +706,7 @@ def test_a_stopped_discovery_judges_no_servers_and_leaves_no_retry_wait(hermes_h
 
     def stopped_discovery() -> None:
         mcp_startup._stopped_discoveries.add(threading.current_thread())
-        for name, call in (("discover", lambda: manager._discover_mcp_tools(None)),
+        for name, call in (("discover", lambda: manager.discover_mcp_tools(None)),
                            ("pass", lambda: manager._run_discovery_pass({"late": {}}))):
             if name == "pass":
                 with get_runtime_store().lock:
