@@ -66,7 +66,8 @@ def check_respawn_guard(
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
+    PR, or a ``crashed`` run end followed it: the worker died before finishing
+    the PR it opened — owner decision 2026-11-19). The review lane skips the last two: they are the *inputs* to a review
     handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
@@ -153,8 +154,12 @@ def check_respawn_guard(
     #    comment (operator reassign, reviewer changes_requested, review reopen)
     #    names the profile that must now work on THAT PR — a closer or the
     #    implementer finishing it, not a duplicate implementation (#111910). A
-    #    crash/reclaim is not a handoff, so the worker that opened the PR is still
-    #    not re-spawned against it.
+    #    ``crashed`` run end AFTER that comment lifts it too (owner decision
+    #    2026-11-19, Paraphe kanban-respawn-guard-crash-20261118): the worker died
+    #    before finishing the PR it opened, so the next tick resumes the same card
+    #    and branch, bounded by the failure breaker instead of a 24 h wait. A
+    #    ``reclaimed``/``promoted``/``unblocked`` requeue is not a crash and keeps
+    #    the hold (LS-4168 R3).
     pr_times = [t for t, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
                                           cols=", body, created_at AS raw_stamp", unreadable=now)  # duplicate-PR risk: fail closed
                 if _RESPAWN_GUARD_PR_URL_RE.search(_kb._lossy_text(c["body"]) or "")
@@ -163,7 +168,8 @@ def check_respawn_guard(
         # Strictly after: a same-second tie stays guarded (fail closed).
         if any(_is_handoff_event(e["kind"], e["payload"]) for _, e in _rows_since(
                 conn, "task_events", task_id, max(pr_times),
-                "AND kind IN ('assigned', 'changes_requested', 'review_reopened')", cols=", kind, payload", strict=True)):
+                "AND kind IN ('assigned', 'changes_requested', 'review_reopened', 'crashed')",
+                cols=", kind, payload", strict=True)):
             return None
         return "active_pr"
 
